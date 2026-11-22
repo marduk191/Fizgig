@@ -5,6 +5,193 @@ _ARTICLE = "https://github.com/shootthesound/Fizgig/blob/master/docs/NEWS.md"
 
 NEWS = [
     {
+        "date": "22 Nov 2026",
+        "title": "Studio swaps LoRAs for the queue and other tabs too",
+        "body": (
+            "A queued Studio job that differs only by its primary LoRA swaps it on the loaded model, and your next "
+            "Render swaps yours back in a second or so. A second Studio tab that loads over the first now says so.\n\n"
+            "Launch Fizgig AMD.bat points MIOpen at its database in _rocm_sdk_devel\\bin again (9.8.4 left it unset), "
+            "and FIZGIG_MIOPEN=0 turns MIOpen off for convolutions, for testing."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#22-nov-2026-studio-swaps-loras-for-the-queue-and-other-tabs-too"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.8.5"}],
+    },
+    {
+        "date": "22 Nov 2026",
+        "title": "Studio switches LoRAs in a second",
+        "body": (
+            "Choose another primary LoRA in Studio and press Render: it goes on the model already loaded in a second "
+            "or so, where the whole model used to load again (minutes on a large model such as MOSS-Image).\n\n"
+            "Both AMD launchers now point MIOpen at its packaged kernel database, and a GGUF file in a model slot is "
+            "refused at once instead of being read in full."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#22-nov-2026-studio-switches-loras-in-a-second"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.8.4"}],
+    },
+    {
+        "date": "21 Nov 2026",
+        "title": "Frankenstein mode: blend MiniMax H3 Image with H3 video",
+        "body": (
+            "An experiment: Studio's new Studio mode blends MiniMax H3 Image with H3 video block by block, to see what "
+            "H3 video's sense of motion does for H3 Image's stills. ✨Motion is a good start; it's here for now.\n\n"
+            "H3 Image now runs in Studio on a 16 GB card, Flux 3 trains at bf16 on one, and block swap, AMD previews "
+            "and the training queue get fixes."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#21-nov-2026-frankenstein-mode-blend-minimax-h3-image-with-h3-video"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.8.3"}],
+    },
+    {
+        "date": "19 Nov 2026",
+        "title": "MiniMax H3 Image fine-tuning, and Studio as a generator",
+        "body": (
+            "Fine-tune is now a kind of training for MiniMax H3 Image, with a built-in 5e-5 preset and the training "
+            "adapter on: it saves a full H3 Image file that Studio and ComfyUI load as the base, on cards down to 24 GB.\n\n"
+            "Leave Studio's primary empty and it renders the base model on its own, any model; Unload primary takes "
+            "a LoRA out without reloading. On H3 Image, Studio's sizes go up to 12288."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#19-nov-2026-minimax-h3-image-fine-tuning-and-studio-as-a-generator"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.8.2"}],
+    },
+    {
+        "date": "19 Nov 2026",
+        "title": "Studio's own queue and outputs folder",
+        "body": (
+            "Studio has its own queue: while a render is going, Add to queue lines up the next (another model or LoRA "
+            "too), each job is saved, and a training run waits for a Studio render instead of cutting it short.\n\n"
+            "Save writes straight into Studio_Outputs, Save every render saves each one, and the arrows between "
+            "Baseline and Tweaked hide a pane, which then isn't rendered. MiniMax H3 previews can start and end on "
+            "a picture."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#19-nov-2026-studios-own-queue-and-outputs-folder"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.8.1"}],
+    },
+    {
+        "date": "19 Nov 2026",
+        "title": "MiniMax H3 Turbo previews keep their steps",
+        "body": (
+            "Changing a Samples-tab setting while a MiniMax H3 run trained sent the plain Steps box (20) to the run "
+            "instead of the Turbo preview steps, so its Turbo previews came out with artefacts.\n\n"
+            "They now keep your Turbo steps and strength, and Resume takes them too."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#19-nov-2026-minimax-h3-turbo-previews-keep-their-steps"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.8.0"}],
+    },
+    {
+        "date": "18 Nov 2026",
+        "title": "MiniMax H3 Studio twice as fast, long clips in pieces, Continue and Loop back",
+        "body": (
+            "On the int8 base, MiniMax H3 Studio renders through the int8 kernel ComfyUI uses: a 5-second clip's "
+            "six steps take about half the time, and the int8 video VAE works.\n\n"
+            "In pieces makes clips of any length, Continue adds a clip on the end of the one you rendered, and Loop "
+            "back adds one that returns to its first frame. Plus Cancel in Studio and the big caption view a line "
+            "at a time."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#18-nov-2026-minimax-h3-studio-twice-as-fast-long-clips-in-pieces-continue-and-loop-back"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.7.9"}],
+    },
+    {
+        "date": "18 Nov 2026",
+        "title": "Download a dataset onto a pod, caption jobs in the queue, and every preview setting in one place",
+        "body": (
+            "On a pod, the Start tab downloads a training folder straight from a Hugging Face, Google Drive or zip "
+            "link, so a big dataset no longer goes up from your home connection.\n\n"
+            "The Captions tab's Add to queue captions a folder before the run you queue after it, and the Samples "
+            "gallery lists every setting the previews use, with Copy. Krea 2 previews fit 16 and 24 GB AMD cards."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#18-nov-2026-download-a-dataset-onto-a-pod-caption-jobs-in-the-queue-and-every-preview-setting-in-one-place"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.7.8"}],
+    },
+    {
+        "date": "17 Nov 2026",
+        "title": "Repeats from folder names, and several captions per picture",
+        "body": (
+            "Sub-folders named like 10_Laffey_base train that many times an epoch (Repeats from folder names, under "
+            "Also train on its sub-folders), the naming kohya's sd-scripts and OneTrainer use.\n\n"
+            "Caption files can hold several captions, one per line, picked at random each time a picture trains "
+            "(Several captions per picture), and the Captions tab shows them a line at a time."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#17-nov-2026-repeats-from-folder-names-and-several-captions-per-picture"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.7.7"}],
+    },
+    {
+        "date": "17 Nov 2026",
+        "title": "LoRA Isolation learns on MiniMax H3 video, Royale renders part of a run, and Gizmo's crop box follows the mouse",
+        "body": (
+            "Fizgig LoRA Isolation and Leave the rest of the model alone learned nothing with Automagic (every MiniMax "
+            "H3 and H3 Image preset); such a run now trains with AdamW, at the Learning Rate box's rate or Adaptive "
+            "LR's.\n\n"
+            "LoRA Royale renders part of a run (Epochs from ... to ...), and Gizmo's crop box is drawn, moved and "
+            "resized as you drag."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#17-nov-2026-lora-isolation-learns-on-minimax-h3-video-royale-renders-part-of-a-run-and-gizmos-crop-box-follows-the-mouse"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.7.6"}],
+    },
+    {
+        "date": "16 Nov 2026",
+        "title": "MiniMax H3 at int8 on any pruned file, and H3 Image on 12 GB cards",
+        "body": (
+            "A pruned bf16 or fp8 MiniMax H3 or H3 Image file is converted to int8 as it loads, so Auto trains it at "
+            "int8 instead of stopping at load. The full unpruned checkpoint stays 4-bit.\n\n"
+            "H3 Image's Auto swaps blocks for its 4-bit base on 12 GB cards instead of spilling into system memory, "
+            "and the Linux AMD installer works on Arch and CachyOS."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#16-nov-2026-minimax-h3-at-int8-on-any-pruned-file-and-h3-image-on-12-gb-cards"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.7.5"}],
+    },
+    {
+        "date": "15 Nov 2026",
+        "title": "Gizmo's crop box reworked, AMD fixes, and Automagic v4's real rate",
+        "body": (
+            "Gizmo's crop box drags from any corner, keeps a locked shape smoothly, reaches every edge of the frame "
+            "and can be moved, typed, placed and saved.\n\n"
+            "An AMD PC with built-in graphics now trains on its graphics card, and Krea 2 LoKR fits 16 GB AMD cards "
+            "better. Automagic v4 shows the rate it really moves the weights at, on the run card, the chart and the log."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#15-nov-2026-gizmos-crop-box-reworked-amd-fixes-and-automagic-v4s-real-rate"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.7.4"}],
+    },
+    {
+        "date": "15 Nov 2026",
+        "title": "Cleaner H3 Image pictures with LCM, and Stop for a paused run",
+        "body": (
+            "MiniMax H3 Image now renders with LCM by default, on the Samples tab and in Studio: much cleaner skin, "
+            "hands and faces on text-to-image, the epoch 0 previews included, in the same 6 steps. Euler is still "
+            "there, and the info button gives the ComfyUI settings for each.\n\n"
+            "H3 Image previews go up to 4096 px, and Studio starts at 1280. A paused run no longer holds the queue: "
+            "Stop paused run ends the pause, and Continue carries it on later."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#15-nov-2026-cleaner-h3-image-pictures-with-lcm-and-stop-for-a-paused-run"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.7.3"}],
+    },
+    {
+        "date": "15 Nov 2026",
+        "title": "A regularisation set for LoRAs, AMD fixes, and Gizmo prepares a whole folder",
+        "body": (
+            "Train a LoRA against a regularisation dataset from the Subjects card, for the cases that need it: in our "
+            "testing DOP and Fizgig LoRA Isolation still do better for most people.\n\n"
+            "Gizmo's Prepare a folder makes a whole folder of videos trainable in one go, into a new folder, with a "
+            "Longest clip choice for 16 GB cards, and clips with 48 kHz sound now train as they are. On AMD, Krea 2 "
+            "renders above 512 px and LoKR training are fixed, and the Linux installer works again. ACE-Step caches "
+            "long songs on 16 GB cards."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#15-nov-2026-a-regularisation-set-for-loras-amd-fixes-and-gizmo-prepares-a-whole-folder"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.7.2"}],
+    },
+    {
+        "date": "14 Nov 2026",
+        "title": "Every job keeps its own view",
+        "body": (
+            "A pill at the top right (bottom right on a phone) says what the tabs are showing. Press it to switch "
+            "between the run training now, the runs in your queue and a clean start: the Start, Image Prep, Captions, "
+            "Samples and Training tabs all change to that job's folder, captions, prompts, settings and previews.\n\n"
+            "Likeness and Style scores now belong to each run, with your three reference photos remembered per training "
+            "folder. You can star the previews you like, and a run cut off when Fizgig closed is offered again at the "
+            "next start."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#14-nov-2026-every-job-keeps-its-own-view"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.7.1"}],
+    },
+    {
         "date": "12 Nov 2026",
         "title": "Top-end likeness for MiniMax H3 Image",
         "body": (

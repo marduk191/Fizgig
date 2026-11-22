@@ -37,6 +37,10 @@ SIZES = ("512", "640", "768", "1024", "1280", "1536", "2048")
 KINDS = (("standard", "Standard LoRA"), ("edit", "Edit (original + edited photo pairs)"),
          ("slider", "Slider (a dial between two looks)"), ("finetune", "Fine-tune the whole model"))
 FT_REG_MULT = ("0.05", "0.1", "0.2", "0.3", "0.5", "0.75", "1.0")
+# the Subjects card's Regularisation dataset (a LoRA's): how much of its folder each epoch uses
+REG_MATCH = "Match my training pictures"
+REG_USES = (REG_MATCH, "10%", "25%", "50%", "75%", "100%")
+REG_FOLD = "Regularisation dataset (optional)"
 CAPTION_DROPOUTS = ("Off", "0.05", "0.10 (strong)")
 # rows that belong together, drawn as one box each on the Training tab (app.js renderSection): the box sits where its
 # first row is, its rows side by side, their hints behind its ?
@@ -92,7 +96,7 @@ DEFAULTS = {
     "FAMILY_MP_MANUAL": False, "FAMILY_MP_FACECROPS_FIRST": True, "FAMILY_SUBJECT_KIND": "From its captions", "FAMILY_SUBJECT_KIND2": "From its captions",
     "FAMILY_SUBJECT_KIND3": "From its captions", "FAMILY_SUBJECT_KIND4": "From its captions",
     "SAVE_STATE_ON_TRAIN_END": True, "KEEP_LAST_N_STATES": "2", "KREA2_LOSS_WATCH": False,
-    "KREA2_PER_IMAGE_LR": False, "KREA2_AUTO_RECAPTION": False, "TRAIN_SUBFOLDERS": False, "CAPTION_TRIGGER_WORD": "",
+    "KREA2_PER_IMAGE_LR": False, "KREA2_AUTO_RECAPTION": False, "TRAIN_SUBFOLDERS": False, "TRAIN_SUBFOLDER_REPEATS": False, "MULTI_CAPTION": False, "CAPTION_TRIGGER_WORD": "",
     "RECAPTION_FIRST": "Training caption (person or character)", "RECAPTION_SECOND": "Exhaustive detail (person or character)", "KREA2_WARMUP_LOOK": False,
     "FAMILY_PRECISION": launch.PRECISION_LABELS["auto"], "FAMILY_EMA": "0.98 (recommended)",
     "FAMILY_TRAINING_ADAPTER": True, "FAMILY_KIND": "standard", "FAMILY_FAST_ID": False,
@@ -105,6 +109,7 @@ DEFAULTS = {
     "FAMILY_SLIDER_ANCHOR_WEIGHT": "1", "FAMILY_SLIDER_ULTRA": False,
     "FAMILY_FT_ROTATIONS": "10", "FAMILY_FT_SAVE_EVERY": "1", "FAMILY_FT_ROTATE_EVERY": "1",
     "FAMILY_FT_FUSED": True, "FAMILY_FT_REG_DIR": "", "FAMILY_FT_REG_MULT": "0.2",
+    "FAMILY_REG_ON": False, "FAMILY_REG_DIR": "", "FAMILY_REG_MULT": "1.0", "FAMILY_REG_USE": REG_MATCH,
     "DATASET_MEGAPIXELS": "0.25", "DATASET_CAPTION_EXT": ".txt", "ENABLE_BUCKET": True, "BUCKET_NO_UPSCALE": True,
     "ENABLE_CACHE": True, "MASKED_TRAINING": False, "MASK_FLOOR": "0.1 (recommended)", "MASK_PRIOR": "Off", "FACE_BOOST": False, "FACE_BOOST_AREA": "Face and hair",
     "METADATA_TITLE": "", "METADATA_AUTHOR": "", "METADATA_DESCRIPTION": "", "METADATA_LICENSE": "",
@@ -142,7 +147,7 @@ def _recaption_key(label, default):
 def _optimizers():
     from fizgig.training.optimizers import available_optimizers
     try:
-        return list(available_optimizers())
+        return list(available_optimizers(probe=False))
     except Exception:
         return ["adamw8bit", "adamw"]
 
@@ -174,6 +179,8 @@ def _option_row(opt):
                 **({"labels": list(opt.suggestions)} if kind == "combo" else {}),
                 **({"warn": opt.warn, "warn_link": opt.warn_link} if opt.warn else {}),
                 **({"featured": True} if opt.featured else {}),
+                **({"explain": opt.explain} if opt.explain else {}),
+                **({"renamed": dict(opt.choice_renamed)} if opt.choice_renamed else {}),
                 **({"advanced_of": opt.requires.partition("=")[0]} if opt.advanced and opt.requires else {}),
                 **({"split": list(opt.split), "split_hint": opt.split_hint} if kind == "split" and opt.split else {}),
                 **({"slide": list(opt.slide), "slide_hint": opt.slide_hint,
@@ -276,6 +283,7 @@ SUBJECTS_PEOPLE_HINT = ("For people: up to 4 work well, with 2 or 3 of them in o
 def form(desc):
     opts = [o for o in desc.options if o.kind != "fixed"]
     pictures = bool({"photo", "clip"} & set(desc.media))     # sizes and megapixels only mean something for pictures
+    sizes = SIZES + tuple(str(s) for s in desc.preview_more_sizes)     # a model made for bigger pictures: more (#348)
     by_section = lambda tab, section=None, mode=None: [_option_row(o) for o in opts if o.tab == tab and (
         section is None or o.section == section) and (mode is None or (o.mode == "finetune") == (mode == "finetune"))]
     sections = []
@@ -303,7 +311,12 @@ def form(desc):
              "note"),
         _row("FAMILY_KIND", "Kind of training", "radio", choices=[label for _, label in ks], default=ks[0][1],
              sets={label: kind_sets(desc, k) for k, label in ks if kind_sets(desc, k)}) if len(ks) > 1 else None,
-        _row("TRAIN_SUBFOLDERS", "Also train on its sub-folders", "check", SUBFOLDERS_HINT, default=False),
+        _row("TRAIN_SUBFOLDERS", "Also train on its sub-folders", "check", SUBFOLDERS_HINT, default=False,
+             full=True),
+        _row("TRAIN_SUBFOLDER_REPEATS", "Repeats from folder names", "check", REPEATS_HINT, default=False,
+             note_table=True, full=True, child=True),
+        _row("MULTI_CAPTION", "Several captions per picture (one per line)", "check", MULTI_CAPTION_HINT,
+             default=False, note_info=True, full=True) if desc.multi_caption else None,
         _row("LEARNING_RATE", "Learning Rate", default=DEFAULTS["LEARNING_RATE"]),
     ]
     if desc.adaptive_lr:
@@ -476,11 +489,34 @@ def form(desc):
                       "The box shows the word Fizgig found. Type over it only if that is wrong."),
             _row("FAMILY_DOP_CLASS" + ("" if n == 1 else str(n)), f"Subject {n} - what they are",
                  hint="One word: woman, man, girl, boy, dog, cat, car ...\n"
-                      "The box shows what Fizgig found. Type over it only if that is wrong."))],
+                      "Leave the rest of the model alone: it takes the trigger word's place in the captions that keep "
+                      "the model as it was, so the model's own man (or woman ...) is what stays. Empty, the trigger "
+                      "word is just left out of them.\n"
+                      "Fizgig LoRA Isolation: the box shows what Fizgig found. Type over it only if that is wrong."))],
         # how often and how strongly the trigger-free pass runs is the tested recipe (every second step, x2): no control
         # last, under everything that changes them: what training will use, per subject (one of its own captions)
         *[_row(f"_subject{n}_as", f"Subject {n} - what training will use", "note", hint_labels=True)
           for n in ((1, 2, 3, 4) if desc.multi_concept else (1,))],
+        # the card's last part, in a fold of its own (closed until the tick is on), under Check a trigger word: a
+        # regularisation dataset, which sets everything above aside for the run (#332)
+        *([_row("FAMILY_REG_ON", "Train with a regularisation dataset", "check",
+                "For a LoRA that changes too much besides its subject. Alongside your training pictures, Fizgig "
+                "trains on a second folder of ordinary pictures of the same kind of thing (other people for a "
+                "person, other characters for a character, other pictures in the genre for a style). They hold the "
+                "model's idea of that kind of thing in place while your subject trains. It is an alternative to DOP "
+                "and Fizgig LoRA Isolation, so the choices above are set aside while it is on.",
+                fold="lorareg", fold_label=REG_FOLD, fold_on="FAMILY_REG_ON"),
+           _row("FAMILY_REG_DIR", "Regularisation pictures", "folder",
+                "Real pictures, each with a caption file that describes it and does not use your trigger word. Not "
+                "pictures the model made: those teach it its own mistakes. Aim for at least as many as your "
+                "training pictures.", upload=True, start="data", fold="lorareg"),
+           _row("FAMILY_REG_MULT", "Regularisation LR ×", "combo",
+                "The regularisation pictures train at this fraction of the learning rate. 1.0 trains them as firmly "
+                "as your own pictures; lower makes them a lighter anchor.", choices=FT_REG_MULT, fold="lorareg"),
+           _row("FAMILY_REG_USE", "Use each epoch", "choice",
+                "How many of the regularisation pictures each epoch trains on: a different handful each epoch, so "
+                "over a run the whole folder is used.", REG_USES, fold="lorareg")]
+          if desc.lora_regularisation else []),
     ]
     if desc.training_adapter:
         params.append(_row("FAMILY_TRAINING_ADAPTER", "Training adapter (recommended)", "check",
@@ -653,7 +689,7 @@ def form(desc):
     labels = {**launch.PRECISION_LABELS, **dict(desc.precision_labels or ())}
     add("memory", "Memory & Precision", "training", [
         _row("BLOCKS_SWAP", "Blocks Swap", "combo", "Auto plans the fewest swapped blocks that fit your free VRAM.",
-             SWAP),
+             SWAP) if launch.swaps_blocks(desc) else None,       # SDXL, Anima, ACE-Step: no block swap to set
         _row("FAMILY_PRECISION", desc.precision_label or "Base precision", "choice", desc.precision_hint,
              [labels[p] for p in precisions], default=labels["auto"]) if len(desc.precisions) > 1 else None,
         _row("COMPILE_BLOCKS", "Compile Blocks", "choice", desc.compile_hint, ["Auto", "On", "Off"])
@@ -798,10 +834,17 @@ def form(desc):
              "Optional - every preview edits this photo with its prompt, at the photo's shape. Leave empty for normal "
              "previews. An Edit LoRA run previews on the photo set on its own card instead.",
              upload=True, start="data") if desc.reference_kind else None,
+        *[_row(f"SAMPLE_{kf.upper()}_FRAME", f"{kf.capitalize()} frame", "path",
+               f"Optional - every clip preview {'starts' if kf == 'first' else 'ends'} on this picture, cropped to the "
+               "preview's shape from its centre. For a LoRA captioned for what happens next in a clip (an "
+               "image-to-video dataset), whose previews mean little without the picture they start from. Leave "
+               "empty for normal previews. A still preview uses neither; the Reference training base ignores both. "
+               "A change reaches a run at its next Start or Resume.",
+               upload=True, start="data") for kf in desc.preview_keyframes],
         # a picture size only for a model that makes pictures (ACE-Step's previews are songs: the launcher then
         # uses the description's own preview size)
-        _row("SAMPLE_WIDTH", "Width", "choice", choices=SIZES, default=str(desc.preview_width)) if pictures else None,
-        _row("SAMPLE_HEIGHT", "Height", "choice", choices=SIZES, default=str(desc.preview_height)) if pictures else None,
+        _row("SAMPLE_WIDTH", "Width", "choice", choices=sizes, default=str(desc.preview_width)) if pictures else None,
+        _row("SAMPLE_HEIGHT", "Height", "choice", choices=sizes, default=str(desc.preview_height)) if pictures else None,
         _row("SAMPLE_STEPS", "Steps", default=str(desc.preview_steps)),
         _row("SAMPLE_SEED", "Seed", hint="0 = random"),
         *by_section("samples"),
@@ -950,6 +993,44 @@ CONCEPT_ROWS = (("FAMILY_CONCEPT_DIR", "FAMILY_DOP_TRIGGER2", "FAMILY_DOP_CLASS2
 DOP_EXTRA_ROWS = {k for _d, t, c in CONCEPT_ROWS for k in (t, c)}
 
 
+REG_KEYS = ("FAMILY_REG_ON", "FAMILY_REG_DIR", "FAMILY_REG_MULT", "FAMILY_REG_USE")
+REG_GREYED = "Greyed out: a regularisation dataset is on (at the bottom of this card). Untick it to use these."
+_SUBJECT_KEYS = {}
+
+
+def _subject_keys(desc):
+    """The Subjects card's own settings, every one above its Regularisation dataset fold: what turning that on greys.
+    Read from the card (form()), so a row added to it later is greyed too."""
+    if desc.key not in _SUBJECT_KEYS:
+        sec = next((s for s in form(desc)["sections"] if s["id"] == "subjects"), {"rows": []})
+        _SUBJECT_KEYS[desc.key] = tuple(r["key"] for r in sec["rows"]
+                                        if r["kind"] not in ("note", "shown") and not r.get("fold"))
+    return _SUBJECT_KEYS[desc.key]
+
+
+def reg_ticked(desc, values):
+    """The Subjects card's Regularisation dataset is ticked and applies (a family with it, a Standard LoRA or LoKR)."""
+    return bool(getattr(desc, "lora_regularisation", False)) and _kind(desc, values) == "standard" \
+        and bool(values.get("FAMILY_REG_ON"))
+
+
+def _reg_budget_note(desc, values, image_folder):
+    """The figure beside Use each epoch: how many regularisation pictures an epoch takes, and what that does to an
+    epoch's length (launch.lora_reg_budget: the number the trainer is given)."""
+    st = {**values, "image_folder": image_folder, "subfolders": bool(values.get("TRAIN_SUBFOLDERS")),
+          "subfolder_repeats": bool(values.get("TRAIN_SUBFOLDER_REPEATS")), "FAMILY_FT": False, "FAMILY_SLIDER": False, "FAMILY_EDIT": False}
+    if not launch.lora_reg_dir(desc, st):
+        return "Pick the folder to see how many that is."
+    per, have, train = launch.lora_reg_budget(desc, st)
+    if not have:
+        return "That folder has no pictures yet."
+    said = (f"all {have} pictures, every epoch" if per >= have else
+            f"{per} of {have} pictures, a different {per} each epoch" +
+            (" (as many as your training pictures)" if not str(values.get("FAMILY_REG_USE") or "").strip()[:1].isdigit()
+             else ""))
+    return said[0].upper() + said[1:] + (f". Each epoch goes from {train} pictures to {train + per}." if train else ".")
+
+
 def concept_count(values):
     """Subjects in a Multi Concept run, the training folder included (2-4)."""
     v = str(values.get("FAMILY_CONCEPT_COUNT") or CONCEPT_COUNTS[0])
@@ -967,8 +1048,10 @@ def batch_blockers(desc, values):
     if not desc.batch_training:
         return ["this model trains one picture a step"]
     kind = _kind(desc, values)
+    reg = reg_ticked(desc, values)          # a regularisation dataset sets DOP and Isolation aside (greyed, kept)
     out = [w for on, w in ((kind == "edit", "an edit"), (kind == "slider", "a slider"),
-                           (values.get("FAMILY_DOP"), "DOP"), (values.get("FAMILY_MULTI_PERSON"), "Fizgig LoRA Isolation"),
+                           (values.get("FAMILY_DOP") and not reg, "DOP"),
+                           (values.get("FAMILY_MULTI_PERSON") and not reg, "Fizgig LoRA Isolation"),
                            (str(values.get("STAGE_MP") or "Off") != "Off", "Start at a smaller size"),
                            (values.get("MASKED_TRAINING") and str(values.get("MASK_PRIOR") or "Off") != "Off",
                             "keeping the model's own picture outside the mask")) if on]
@@ -981,31 +1064,163 @@ def _on(values, o):
     return v not in (None, "", False, "0", 0)
 
 
-SUBFOLDERS_HINT = ("Off: only the pictures directly in the training folder are used.\nOn: the pictures in its "
-                   "sub-folders are trained on too, at any depth, each sub-folder as its own set with its own captions "
-                   "and cache, so a big dataset can stay organised. Every picture trains once an epoch, wherever it "
-                   "is. Image Prep and Captions work on one folder at a time: to caption or mask a sub-folder, choose "
-                   "it as the training folder on the Start tab.")
+SUBFOLDERS_HINT = ("Trains the pictures in every sub-folder too, each with its own captions. Image Prep and "
+                   "Captions work on one folder at a time: choose a sub-folder as the training folder on the Start "
+                   "tab to caption or mask it.")
+
+
+REPEATS_HINT = ("A sub-folder named with a number and an underscore, like 3_blue, is seen that many times each "
+                "epoch; one without a number is seen once. The same naming kohya and OneTrainer use.")
+
+
+MULTI_CAPTION_HINT = ("Each line of a caption file is a separate caption, and each time a picture trains one of its "
+                      "lines is randomly picked. Put the style you prompt with most on line 1: auto-recaption rewrites only "
+                      "line 1, and training maps and Leave the rest of the model alone use it.")
+
+
+def multi_caption_note(desc, values, image_folder):
+    """(show the row, its note): the row shows when the run's caption files have several lines, or it is ticked.
+    Ticked: pictures, captions and the caching cost; unticked: how many files have several lines, and what that does
+    today."""
+    ext = _str(values.get("DATASET_CAPTION_EXT")) or ".txt"
+    folders = [image_folder] if image_folder and os.path.isdir(image_folder) else []
+    if folders and values.get("TRAIN_SUBFOLDERS"):
+        folders += [f for _r, f in launch.subfolders(image_folder, (_str(values.get("LORA_OUTPUT_DIR")),))]
+    counts = {}                     # every picture's caption file: its lines (0 = no caption, it trains on an empty one)
+    for f in folders:
+        counts.update({os.path.join(f, n): k for n, k in launch.caption_line_counts(f, ext).items()})
+    many = {p: k for p, k in counts.items() if k > 1}
+    on = bool(values.get("MULTI_CAPTION"))
+    if not on:
+        if not many:
+            return False, ""
+        names = sorted(os.path.basename(p) for p in many)
+        which = f" ({', '.join(names[:3])}{', ...' if len(names) > 3 else ''})" if len(names) <= 5 else ""
+        captioned = sum(1 for k in counts.values() if k)
+        return True, (f"{len(many):,} of your {captioned:,} caption files {'has' if len(many) == 1 else 'have'} more "
+                      f"than one line{which}. Tick to train each line as its own caption, a random line each time the "
+                      f"picture trains; unticked, each file is one caption.")
+    if not counts:
+        return True, ""
+    if not many:
+        return True, "No caption file here has more than one line, so this changes nothing yet."
+    pics, total = len(counts), sum(max(k, 1) for k in counts.values())
+    span = f"{min(many.values())}-{max(many.values())}" if min(many.values()) != max(many.values()) else \
+        str(max(many.values()))
+    return True, (f"{total:,} captions for {pics:,} picture{'s' if pics != 1 else ''} ({len(many):,} with {span} "
+                  f"lines). Preparing the captions takes about {total / pics:.1f}x as long; training speed doesn't "
+                  f"change.")
+
+
+def _num(values, key, default):
+    try:
+        return max(1, int(float(_str(values.get(key)) or default)))
+    except ValueError:
+        return int(default)
+
+
+def _even_out(rows):
+    """The rename that evens out the smallest folder against the largest, when no folder is numbered yet: a line, or
+    "" when they're already close."""
+    subs = [(lab, n) for lab, _f, n, _r in rows if lab != "the training folder" and n]
+    if len(subs) < 2:
+        return ""
+    big_lab, big = max(subs, key=lambda x: x[1])
+    lab, n = min(subs, key=lambda x: x[1])
+    k = round(big / n)
+    if k < 2:
+        return ""
+    base = lab.rstrip("/").split("/")[-1]
+    total = sum(m for _l, _f, m, _r in rows)
+    return (f"{lab} has the fewest pictures, so it gets the least training ({100 * n / total:.0f}%). To even it out, "
+            f"rename the folder {base} to {k}_{base} in your file browser ({n:,} x {k} = {n * k:,}, close to "
+            f"{big_lab}'s {big:,}), then come back here. That folder is cached again on the next Start.")
+
+
+def repeats_note(desc, values, image_folder):
+    """The Repeats from folder names tick's note: the epoch line, each folder's pictures x repeats and share of an
+    epoch as a table ("| ... |" lines, the first its header; "|!" marks a folder with a very small share), then what
+    the repeats do to the run (its length, previews and saves, steps at a Batch size above 1)."""
+    reg = _str(values.get("FAMILY_REG_DIR")) if reg_ticked(desc, values) else ""
+    subs = launch.subfolders(image_folder, (_str(values.get("LORA_OUTPUT_DIR")), reg))
+    if not subs:
+        return ""
+    st = {"image_folder": image_folder, "LORA_OUTPUT_DIR": values.get("LORA_OUTPUT_DIR")}
+    rows = launch.repeat_rows(desc, st, subs)
+    total = sum(n * r for _l, _f, n, r in rows)
+    pics = sum(n for _l, _f, n, _r in rows)
+    if not total:
+        return ""
+    numbered = [rel for rel, _f in subs if launch.looks_like_repeats(rel)]
+    out = [(f"Each epoch: {total:,} pictures, from {pics:,} in the folders, each seen as many times as its "
+            f"folder's number." if total > pics else
+            f"Each epoch: each of the {pics:,} pictures once."),
+           "| Folder | Pictures | Repeats | Seen per epoch | Share of training |"]
+    small = 3.0
+    for label, _f, n, r in sorted(rows, key=lambda x: -x[2] * x[3]):
+        share = 100 * n * r / total
+        flag = "!" if share < small and len(rows) > 1 else ""
+        out.append(f"|{flag} {label} | {n:,} | {r}x | {n * r:,} | {f'{share:.0f}%' if share >= 1 else '<1%'} |")
+    if not numbered:
+        out.append("None of the folder names starts with a number yet, so every folder is seen once an epoch. "
+                   + (_even_out(rows) or "Start a folder's name with a number (3_name) to see it more often."))
+    for rel, _f in subs:
+        reps, asked = launch.folder_repeats(rel)
+        if asked is not None and asked != reps:
+            out.append(f"{rel}: " + ("0 is read as 1, so it is seen once." if asked < 1 else
+                                     f"{asked} is more than {launch.MAX_FOLDER_REPEATS}, so it is seen "
+                                     f"{launch.MAX_FOLDER_REPEATS} times."))
+    if any(100 * n * r / total < small for _l, _f, n, r in rows) and len(rows) > 1:
+        out.append(f"Marked: under {small:g}% of each epoch, so it will barely train. Check its number if that isn't "
+                   "what you meant.")
+    if total > pics:
+        epochs = _num(values, "MAX_TRAIN_EPOCHS", DEFAULTS["MAX_TRAIN_EPOCHS"])
+        same = max(1, round(epochs * pics / total))
+        line = (f"An epoch takes {total / pics:.1f}x as long, so previews and saves come {total / pics:.1f}x further "
+                f"apart." + (f" For a run of about the same length, set Max Epochs to {same} (it is {epochs})."
+                             if same != epochs else ""))
+        batch = launch.batch_size(desc, values)
+        if batch > 1:
+            line += f" At Batch size {batch} that is about {-(-total // batch):,} steps an epoch."
+        out.append(line)
+    return "\n".join(out)
 
 
 def subfolders_note(desc, values, image_folder):
-    """(the tick's line, its Show all folders / Hide the folders button or None): what it will train and which
-    folders still need captions (on), or what it is leaving out (off)."""
+    """(the tick's line, its one button or None): what it will train and which folders still need captions (on), or
+    what it is leaving out (off). The button: Train them with these repeats / Use these repeats when the folder names
+    look like repeat counts and the repeats tick is off, else Show all folders / Hide the folders (not while the
+    repeats table lists them)."""
     if not image_folder or not os.path.isdir(image_folder):
         return "", None
     # the form's values name the kind of training (a label), not FAMILY_FT: a fine-tune's regularisation folder
     reg = _str(values.get("FAMILY_FT_REG_DIR")) if desc.finetune and _kind(desc, values) == "finetune" else ""
+    reg = reg or (_str(values.get("FAMILY_REG_DIR")) if reg_ticked(desc, values) else "")   # or a LoRA's (#332)
     subs = launch.subfolders(image_folder, (_str(values.get("LORA_OUTPUT_DIR")), reg))
     if not subs:
         return ("This training folder has no sub-folders with pictures." if values.get("TRAIN_SUBFOLDERS") else ""), None
     ext = _str(values.get("DATASET_CAPTION_EXT")) or ".txt"
     counts = [(rel, launch._media_count(f), _uncaptioned(f, ext)) for rel, f in subs]
     more = sum(n for _r, n, _u in counts)
-    if not values.get("TRAIN_SUBFOLDERS"):
-        return (f"{len(subs)} sub-folder{'s' if len(subs) != 1 else ''} with {more:,} more picture"
-                f"{'s' if more != 1 else ''} {'is' if more == 1 else 'are'} not trained on. Tick this to include "
-                f"them."), None
     own = launch._media_count(image_folder)
+    numbered = sorted((rel for rel, _f in subs if launch.looks_like_repeats(rel)),
+                      key=lambda rel: -launch.folder_repeats(rel)[0])       # the clearest example first (3_name)
+    looks = len(numbered) >= 2 and not values.get("TRAIN_SUBFOLDER_REPEATS")
+    if not values.get("TRAIN_SUBFOLDERS"):
+        s = "s" if len(subs) != 1 else ""
+        line = (f"{len(subs)} sub-folder{s} with {more:,} more picture{'s' if more != 1 else ''} "
+                f"{'is' if more == 1 else 'are'} not trained on." if own else
+                f"All {more:,} picture{'s' if more != 1 else ''} {'is' if more == 1 else 'are'} in {len(subs)} "
+                f"sub-folder{s}, which {'is' if len(subs) == 1 else 'are'} not trained on.")
+        if looks:
+            st_ = {"image_folder": image_folder, "LORA_OUTPUT_DIR": values.get("LORA_OUTPUT_DIR")}
+            rr = launch.repeat_rows(desc, st_, subs)
+            x = sum(n * k for _l, _f, n, k in rr) / max(1, sum(n for _l, _f, n, _k in rr))
+            return (line + f" Their names look like repeat counts ({numbered[0]}).",
+                    {"label": f"Train them, with repeats ({x:.1f}x longer epochs)" if x > 1.05 else
+                     "Train them, with repeats",
+                     "values": {"TRAIN_SUBFOLDERS": True, "TRAIN_SUBFOLDER_REPEATS": True}})
+        return line + " Tick this to include them.", None
     rows = ([("the training folder", own, _uncaptioned(image_folder, ext))] if own else []) + counts
     line = f"Training on {len(rows)} folders, {own + more:,} pictures."
     bare = [(rel, u) for rel, _n, u in rows if u]
@@ -1013,6 +1228,11 @@ def subfolders_note(desc, values, image_folder):
         line += (" Not captioned yet, so Start will refuse them: "
                  + " · ".join(f"{rel} ({u:,})" for rel, u in bare[:8])
                  + (f" · and {len(bare) - 8} more folders" if len(bare) > 8 else "") + ".")
+    if looks:
+        return (line + f" These folder names look like repeat counts ({numbered[0]}), but every folder is seen once an "
+                       f"epoch: tick Repeats from folder names below to use them."), None
+    if values.get("TRAIN_SUBFOLDER_REPEATS"):      # the repeats table lists every folder
+        return line, None
     show = bool(values.get("_SUBFOLDER_LIST"))
     if show:
         line += " All folders: " + " · ".join(f"{rel} {n:,}" for rel, n, _u in rows) + "."
@@ -1061,14 +1281,28 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
     if not captioner or not values.get("KREA2_AUTO_RECAPTION"):
         hidden |= {"RECAPTION_FIRST", "RECAPTION_SECOND"}
     kind = _kind(desc, values)
+    # a regularisation dataset (the Subjects card's last fold, #332): the rest of the card is set aside for the run -
+    # greyed, its values kept - so nothing it would switch on elsewhere (Isolation's loss watch off) applies either
+    reg = reg_ticked(desc, values)
     # Also train on its sub-folders: a plain LoRA or a fine-tune (Subjects 2-4, DOP and Isolation keep one folder per
     # subject; an edit or a slider pairs files)
-    if kind in ("edit", "slider") or values.get("FAMILY_MULTICONCEPT") or values.get("FAMILY_DOP")             or values.get("FAMILY_MULTI_PERSON"):
+    if kind in ("edit", "slider") or (not reg and (values.get("FAMILY_MULTICONCEPT") or values.get("FAMILY_DOP")
+                                                   or values.get("FAMILY_MULTI_PERSON"))):
         hidden.add("TRAIN_SUBFOLDERS")
     else:
         notes["TRAIN_SUBFOLDERS"], act = subfolders_note(desc, values, image_folder)
         if act:
             actions["TRAIN_SUBFOLDERS"] = act
+    if "TRAIN_SUBFOLDERS" in hidden or not values.get("TRAIN_SUBFOLDERS") or not (
+            image_folder and launch.subfolders(image_folder, (_str(values.get("LORA_OUTPUT_DIR")),))):
+        hidden.add("TRAIN_SUBFOLDER_REPEATS")       # only under the sub-folder tick, on, with sub-folders to read
+    elif values.get("TRAIN_SUBFOLDER_REPEATS") and image_folder and os.path.isdir(image_folder):
+        notes["TRAIN_SUBFOLDER_REPEATS"] = repeats_note(desc, values, image_folder)
+    if desc.multi_caption:              # Several captions per picture: shown when the captions have several lines
+        show, notes["MULTI_CAPTION"] = ((False, "") if kind in ("edit", "slider") else
+                                        multi_caption_note(desc, values, image_folder))
+        if not show:
+            hidden.add("MULTI_CAPTION")
     if not values.get("FACE_BOOST"):
         hidden.add("FACE_BOOST_AREA")
     if desc.element_boost and launch.boost_too_small(desc, values):    # too few pixels in a small face: greyed, kept
@@ -1111,7 +1345,16 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
                                        f"with Adafactor. Pick Adafactor (recommended: what every Fizgig fine-tune is "
                                        f"tested on), or AdamW8bit, AdamW, AdEMAMix8bit or Lion8bit.")
     opt = str(values.get("OPTIMIZER_TYPE", "")) if kind != "finetune" else ""
-    if opt in ("automagic3", "automagic4"):
+    # with DOP (Leave the rest of the model alone, or Fizgig LoRA Isolation) Automagic can't train, so the run trains
+    # with AdamW (launch.dop_automagic, #364): its rate is the Learning Rate box's, or Adaptive LR's - none greyed
+    dop_swap = (opt in ("automagic3", "automagic4") and kind == "standard" and desc.subject_isolation
+                and bool(values.get("FAMILY_DOP") or values.get("FAMILY_MULTI_PERSON")))
+    if dop_swap:
+        notes["OPTIMIZER_TYPE"] = (f"With the Subjects card's {PEOPLE_MODES[2] if values.get('FAMILY_MULTI_PERSON') else PEOPLE_MODES[1]}, "
+                                   f"this run trains with AdamW instead: {opt} lowers its own rate until training "
+                                   "stops when the model is also being kept as it was. The Learning Rate box sets "
+                                   "AdamW's rate (2e-4 when it holds Automagic's tiny starting value), or Adaptive LR.")
+    elif opt in ("automagic3", "automagic4"):
         disabled |= {"ADAPTIVE_LR", "KREA2_PER_IMAGE_LR", "KREA2_WARMUP_LOOK"}
         force.update({k: False for k in ("ADAPTIVE_LR", "KREA2_PER_IMAGE_LR", "KREA2_WARMUP_LOOK") if values.get(k)})
         if values.get("ADAPTIVE_LR"):            # turned off now: as it shows with Adaptive LR off
@@ -1160,7 +1403,8 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
     # Fizgig LoRA Isolation needs two or more subjects (its recipe teaches a face to belong to one trigger, against
     # a second one): with one, Off and Leave the rest of the model alone stay, Isolation is greyed, and a saved
     # one-subject form on Isolation moves to Leave the rest of the model alone (the nearest: it keeps the DOP pass)
-    one_sub = kind == "standard" and (concept_count(values) if values.get("FAMILY_MULTICONCEPT") else 1) == 1
+    one_sub = kind == "standard" and not reg and \
+        (concept_count(values) if values.get("FAMILY_MULTICONCEPT") else 1) == 1
     if one_sub:
         disabled_choices["FAMILY_PEOPLE_MODE"] = {PEOPLE_MODES[2]: "Needs two or more subjects: add one under Who or "
                                                                    "what is this LoRA of?"}
@@ -1174,7 +1418,7 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
                                            "subjects. Pick 2 subjects above to use it.")
     if kind != "standard":                            # multi-person mode: a LoRA (its LR boost is per step)
         hidden.add("FAMILY_MULTI_PERSON")
-    elif values.get("FAMILY_MULTI_PERSON"):           # it runs on DOP
+    elif values.get("FAMILY_MULTI_PERSON") and not reg:     # it runs on DOP
         force["FAMILY_DOP"] = True
         disabled.add("FAMILY_DOP")
         if desc.loss_watch:             # a new AI caption would be encoded with the trigger unfused
@@ -1218,13 +1462,28 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
     if not (kind == "standard" and values.get("FAMILY_MULTI_PERSON")):
         hidden |= {"FAMILY_MP_MANUAL", "FAMILY_MP_FACECROPS_FIRST"}
         hidden |= set(KIND_ROWS)            # what a subject is only changes the group-picture recipe
-    if not (dop and values.get("FAMILY_SUBJECT_FIX")):
-        hidden |= {"FAMILY_DOP_TRIGGER", "FAMILY_DOP_CLASS"} | DOP_EXTRA_ROWS
-    if not (kind == "standard" and values.get("FAMILY_MULTI_PERSON")):   # "what they are" is the joined word's
+    iso = kind == "standard" and values.get("FAMILY_MULTI_PERSON")
+    fix = dop and values.get("FAMILY_SUBJECT_FIX")
+    if not fix:
+        hidden |= {"FAMILY_DOP_TRIGGER"} | {t for _d, t, _c in CONCEPT_ROWS}
+    # "what they are": Isolation's joined word (a correction, so with Correct ticked); with DOP alone, what the trigger
+    # word becomes in the captions that keep the model as it was - Fizgig can't read that, so it's always shown (#365)
+    if not ((iso and fix) or (dop and not iso)):
         hidden |= {"FAMILY_DOP_CLASS"} | {c for _d, _t, c in CONCEPT_ROWS}
     for i, (d, t, c) in enumerate(CONCEPT_ROWS, start=2):     # subject i's folder, line and words, up to the count
         if i > n_sub:
             hidden |= {d, t, c, f"_subject{i}_as", KIND_ROWS[i - 1]}
+    # the Regularisation dataset fold: a family with it, a Standard LoRA or LoKR (a fine-tune has its own folder)
+    if not getattr(desc, "lora_regularisation", False) or kind != "standard":
+        hidden |= set(REG_KEYS)
+    elif reg:
+        disabled |= set(_subject_keys(desc))
+        for k in ("FAMILY_SUBJECTS", "FAMILY_PEOPLE_MODE"):
+            notes[k] = REG_GREYED
+        hidden |= {f"_subject{i}_as" for i in (2, 3, 4)}       # one subject trains: the training folder
+        notes["FAMILY_REG_USE"] = _reg_budget_note(desc, values, image_folder)
+    else:
+        disabled |= {"FAMILY_REG_DIR", "FAMILY_REG_MULT", "FAMILY_REG_USE"}
     
     kn = _kind_notes(desc)
     if len(kinds(desc)) > 1:
@@ -1319,6 +1578,13 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
             notes["_edit_extras_found"] = _extras_found(desc, values, image_folder)
         else:
             hidden |= {"FAMILY_EDIT_EXTRAS_DIR", "_edit_extras_found"}
+    if desc.preview_keyframes and launch._other_base(desc, {"FAMILY_OPTIONS": _option_values(desc, values)}):
+        # the Reference base (H3's ref2va, #376): the two pictures are its reference pictures, not first / last frames
+        labels.update({f"SAMPLE_{kf.upper()}_FRAME": f"Reference {i}" for i, kf in enumerate(desc.preview_keyframes, 1)})
+        notes[f"SAMPLE_{desc.preview_keyframes[0].upper()}_FRAME"] = (
+            "On the Reference training base these are the previews' reference pictures: say <Picture 1> (and "
+            "<Picture 2>) in the preview prompt for them, e.g. \"the woman in <Picture 1> walks along the beach\". "
+            "Each is fitted to the clip's size. Either can be left empty.")
     for key, old, new, *when in desc.value_moves:     # a changed default, moved once in a saved form
         mark = f"_moved_{key}"
         if not values.get(mark):
@@ -1396,8 +1662,8 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
             elif state == "done":
                 notes["FAMILY_PREVIEW_LOOK"] = "Downloaded: previews use it from the next one."
     if desc.batch_training:
-        one_a_step = kind in ("edit", "slider") or values.get("FAMILY_DOP") or \
-            values.get("FAMILY_MULTI_PERSON")
+        one_a_step = kind in ("edit", "slider") or (not reg and (values.get("FAMILY_DOP") or
+                                                                  values.get("FAMILY_MULTI_PERSON")))
         if one_a_step:
             disabled.add("BATCH_SIZE")
             notes["BATCH_SIZE"] = ("Greyed out: sliders, edits, DOP and Fizgig LoRA Isolation train one picture a "
@@ -1593,6 +1859,8 @@ def inputs(desc, values, *, models, python, repo_dir, image_folder, cache_root, 
                  "height": s("SAMPLE_HEIGHT"), "steps": s("SAMPLE_STEPS"), "cfg": s("SAMPLE_CFG_SCALE") or
                  str(desc.preview_cfg), "negative": s("SAMPLE_NEGATIVE"), "seed": s("SAMPLE_SEED"),
                  "at_first": b("SAMPLE_AT_FIRST"), "prompts": s("SAMPLE_PROMPT").splitlines(), "reference": s("SAMPLE_REFERENCE"),
+                 "keyframes": {kf: s(f"SAMPLE_{kf.upper()}_FRAME") for kf in desc.preview_keyframes
+                               if s(f"SAMPLE_{kf.upper()}_FRAME")},
                  "strengths": list(desc.preview_strengths) if desc.preview_strengths and
                  v.get("SAMPLE_STRENGTHS", True) else [],
                  **({"checkpoint": b("SAMPLE_CHECKPOINT"), "checkpoint_cache": s("CACHE_SAMPLE_MODEL") or "auto",
@@ -1604,8 +1872,12 @@ def inputs(desc, values, *, models, python, repo_dir, image_folder, cache_root, 
                        if b("FAMILY_MULTICONCEPT") and desc.multi_concept and kind not in ("edit", "slider") else []),
         concept_balance=b("FAMILY_CONCEPT_BALANCE"),
         subfolders=b("TRAIN_SUBFOLDERS"),
+        subfolder_repeats=b("TRAIN_SUBFOLDERS") and b("TRAIN_SUBFOLDER_REPEATS"),
+        multi_caption=b("MULTI_CAPTION") and desc.multi_caption,
         FAMILY_OPTIONS=_option_values(desc, v),
     )
+    if launch.lora_reg_on(desc, d):        # a regularisation dataset: the rest of the Subjects card gives way (#332)
+        d.update(multiconcept=False, extra_folders=[], FAMILY_DOP=False, FAMILY_MULTI_PERSON=False)
     return d
 
 

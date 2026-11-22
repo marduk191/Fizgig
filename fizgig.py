@@ -12,17 +12,30 @@ sys.path.insert(0, os.path.join(HERE, "src"))
 #   out.
 # - Intel OpenMP's thread pool sleeps instead of spinning 200 ms after every parallel region: training's small
 #   per-step CPU work kept every core at 100% doing nothing (#18).
-if (sys.platform != "win32" and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
-        and os.environ.get("FIZGIG_NO_EXPANDABLE") != "1"):
-    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-# [fork] Windows gets CUDA's stream-ordered allocator instead, since it rejects expandable_segments outright
-# and would otherwise run every caching, training and workbench subprocess on the default allocator,
-# which fragments under exactly that churn. Measured on a fragmentation repro at ~5% free headroom:
-# num_alloc_retries 9 -> 0, worst-case step 84 ms -> 3.8 ms. Every subprocess's env is built as
-# dict(os.environ, ...) and passed through gpu_env, so they all inherit this. Neither this process nor the
-# server imports torch, but the backend must be fixed before torch loads, so the guard stays: on torch 2.10,
-# setting it after import kills the first CUDA allocation on an internal assert. An existing value and
-# FIZGIG_NO_EXPANDABLE=1 both still win.
+#   ROCm reads its own name, PYTORCH_HIP_ALLOC_CONF, and ignores the CUDA one (#341). On AMD only for datacenter
+#   cards: on consumer Radeon cards they corrupt memory silently (src/fizgig/utils/rocm_alloc.py, #363).
+if sys.platform != "win32" and os.environ.get("FIZGIG_NO_EXPANDABLE") != "1":
+    if os.environ.get("FIZGIG_GPU_BACKEND") != "rocm":
+        os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    else:
+        # loaded by its file, not as fizgig.utils: a worker started in this folder (python -m fizgig.scripts.…) finds
+        # this file as "fizgig" before the package, and fizgig.utils then isn't there (#379). rocm_alloc is stdlib-only
+        import importlib.util
+        _spec = importlib.util.spec_from_file_location(
+            "_fizgig_rocm_alloc", os.path.join(HERE, "src", "fizgig", "utils", "rocm_alloc.py"))
+        _rocm_alloc = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(_rocm_alloc)
+        if _rocm_alloc.expandable_ok():
+            os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+            os.environ.setdefault("PYTORCH_HIP_ALLOC_CONF", "expandable_segments:True")
+# [fork] Windows gets CUDA's stream-ordered allocator. torch 2.10 rejected expandable_segments there outright, so every
+# caching, training and workbench subprocess ran on the default allocator, which fragments under exactly that churn.
+# Measured on a fragmentation repro at ~5% free headroom: num_alloc_retries 9 -> 0, worst-case step 84 ms -> 3.8 ms.
+# torch 2.15 accepts expandable_segments on Windows; re-measured there (8 Nov 2026, idle 5090, 3 seeds) both remove
+# the retries (worst step: default 55-117 ms, cudaMallocAsync 6-10 ms, expandable 7-12 ms), so this stays as the one
+# validated on a real run. Every subprocess env is dict(os.environ, ...) through gpu_env, so they all inherit it. The
+# backend must be fixed before torch loads (setting it after import killed the first CUDA allocation on an internal
+# assert), hence the guard. An existing value and FIZGIG_NO_EXPANDABLE=1 both still win.
 if ("torch" not in sys.modules and sys.platform == "win32" and not os.environ.get("PYTORCH_CUDA_ALLOC_CONF")
         and os.environ.get("FIZGIG_NO_EXPANDABLE") != "1"):
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "backend:cudaMallocAsync"

@@ -77,15 +77,18 @@ async function boot() {
   S.webPort = pr.web_port;
   S.portNow = pr.port_now;
   S.onPod = pr.on_pod;
+  podFetchInit();                          // on a pod: the Start tab's Download a training folder card
   S.hostName = pr.host_name || "";
   if (S.podLocal && S.podLocal.list.length) podLocalDraw();   // drawn before login: now it can say where it sends to
   S.passwordOn = pr.password_on;
   S.portFixed = pr.port_fixed;
   S.pw = {saved: pr.password_saved, env: pr.password_env, lan: pr.lan_ip || ""};
+  S.qtGpu = pr.qt_gpu_option ? {saved: !!pr.qt_disable_gpu, changed: false} : null;   // Linux's and Windows' app window
   S.pod = pr.pod;
   S.outputDefault = pr.output_default || "";
   S.outputPref = pr.lora_output_dir || "";
-  S.set = pr.settings || {}; S.setAbs = pr.abs || {};
+  S.set = pr.settings || {}; S.setAbs = pr.abs || {}; S.sageAttentionOption = !!pr.sageattention_option; S.rocm = !!pr.rocm;
+  S.studioAutosave = pr.studio_autosave || {};
   S.gpu = {chosen: pr.cuda_device || "", list: pr.gpus || [], envLocked: pr.gpu_env_locked};
   S.all = st.values || {};
   S.imageFolder = st.image_folder || "";
@@ -175,6 +178,27 @@ function showTrigger(word) {
   if (S.values) { S.values.CAPTION_TRIGGER_WORD = S.trigger; syncInputs(["CAPTION_TRIGGER_WORD"]); }
 }
 const saveTriggerSoon = debounce((word) => api("/api/trigger", {folder: S.imageFolder || "", word}).catch(() => {}), 500);
+
+// the LoRA name follows the training folder (#386): picking a folder brings back the name last used with it (typed,
+// started or queued), or a folder never named gets its own folder's name. A name you typed for no folder in
+// particular is left alone: only the model's default name, none, or one that came with the folder before is replaced
+const saveFolderNameSoon = debounce((folder, name) => name && api("/api/folder_name", {folder, name}).catch(() => {}), 500);
+const folderBase = (p) => String(p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop()
+  .replace(/[<>:"|?*]/g, "_").replace(/^[.\s]+|[.\s]+$/g, "");
+async function folderNameFollow(was) {
+  const now = S.imageFolder;
+  if (!now || !["draft", "queue"].includes(ctxKind())) return;
+  const get = (f) => api("/api/folder_name?folder=" + encodeURIComponent(f)).then((r) => r.name || "").catch(() => "");
+  const [mine, before] = await Promise.all([get(now), was ? get(was) : ""]);
+  if (S.imageFolder !== now) return;                        // another folder picked meanwhile
+  const cur = String(S.values.LORA_NAME || "").trim();
+  if (cur && cur !== before && cur !== folderBase(was) && cur !== String(defaults().LORA_NAME || "")) return;
+  const name = mine || folderBase(now);
+  if (!name || name === cur) return;
+  S.values.LORA_NAME = name;
+  syncInputs(["LORA_NAME"]);
+  refreshStateSoon(); saveStateSoon();
+}
 
 function defaults() {
   const v = {};
@@ -287,10 +311,25 @@ function renderSections(tab, host) {
           el("span", {class: "sec-video-sub", text: sec.help.sub || "Watch on YouTube"}))));
     }
     // a group's rows (form.py ROW_GROUPS) in one box where its first row is, side by side; their hints behind ?
-    const groups = {};
+    const groups = {}, folds = {};
     for (const r of sec.rows) {
       const row = renderRow(r);
       if (r && r.advanced_of && advancedInto(body, r.advanced_of, row)) continue;
+      if (r && r.fold) {                 // a fold of its own at the card's end, closed unless its tick is on
+        let f = folds[r.fold];
+        if (!f) {
+          const inner = el("div", {class: "form-fold-rows"});
+          const d = el("details", {class: "tc-box form-fold", "data-fold": r.fold},
+            el("summary", {text: r.fold_label || r.label}), inner);
+          S.foldOpen = S.foldOpen || {};
+          d.open = r.fold in S.foldOpen ? S.foldOpen[r.fold] : !!(r.fold_on && S.values[r.fold_on]);
+          d.addEventListener("toggle", () => { S.foldOpen[r.fold] = d.open; });
+          f = folds[r.fold] = {d, inner};
+          body.append(d);
+        }
+        f.inner.append(row);
+        continue;
+      }
       if (!r || !r.group) { body.append(row); continue; }
       let g = groups[r.group];
       if (!g) {
@@ -306,7 +345,11 @@ function renderSections(tab, host) {
       if (r.hint) g.help.append(el("div", {}, el("b", {text: r.label.replace(/:$/, "") + ": "}), r.hint));
     }
     for (const g of Object.values(groups)) if (!g.help.children.length) g.q.remove();
-    if (sec.id === "subjects" && !S.family.startsWith("acestep")) body.append(triggerCheckBlock());
+    // Check a trigger word: after the card's rows, above any fold of its own (the Regularisation dataset)
+    if (sec.id === "subjects" && !S.family.startsWith("acestep")) {
+      const fold = body.querySelector(":scope > .form-fold");
+      if (fold) body.insertBefore(triggerCheckBlock(), fold); else body.append(triggerCheckBlock());
+    }
     const card = el("div", {class: "section-card", id: "sec-" + sec.id, "data-section": sec.id}, head, body);
     show();
     if (sec.extras) host.append(el("div", {class: "extras-divider", "data-extras": "1"}, el("span", {text: "✦ Extras ✦"})));
@@ -349,7 +392,7 @@ function renderRow(r) {
   const kind = {check: "check", radio: "radio", note: "note", text: "wide", path: "wide", folder: "wide", shown: "wide",
     cadence: "cadence", split: "cadence"}[r.kind] || "field";
   const wrap = el("div", {class: "form-row kind-" + kind + (r.featured ? " row-featured" : "") +
-    (r.boxed ? " row-boxed" : ""), "data-key": r.key});
+    (r.boxed ? " row-boxed" : "") + (r.full ? " row-full" : "") + (r.child ? " row-child" : ""), "data-key": r.key});
   if (r.kind === "shown") {                       // a value from elsewhere (the Start tab's folder), read-only here
     const shownRow = el("div", {class: "field-row"}, el("span", {class: "field-label", text: r.label + ":"}),
       el("input", {type: "text", class: "w-path", id: "note_" + r.key, readonly: true, tabindex: -1}));
@@ -376,10 +419,12 @@ function renderRow(r) {
   if (r.lines) return promptLines(r, wrap);
   if (r.kind === "cadence") return cadenceRow(r, wrap);
   if (r.kind === "split") return splitRow(r, wrap);
+  const explain = r.explain ? explainParts(r.explain) : null;
   if (r.kind === "check") {
     input = el("input", {type: "checkbox", id: "f_" + r.key, onchange: (e) => set(e.target.checked)});
     input.checked = !!v;
-    wrap.append(el("label", {class: "checkbox-label"}, input, " " + r.label));
+    const lab = el("label", {class: "checkbox-label"}, input, " " + r.label);
+    wrap.append(explain ? el("div", {class: "explain-line"}, lab, explain.btn) : lab);
   } else if (r.kind === "radio") {
     const box = el("div", {class: "radio-row"});
     for (const c of r.choices) {
@@ -392,9 +437,11 @@ function renderRow(r) {
   } else {
     if (r.kind === "choice") {
       input = el("select", {id: "f_" + r.key, onchange: (e) => set(e.target.value)});
+      // a choice since renamed (FamilyOption.choice_renamed): the saved value reads as its new label
+      const cv = r.renamed && v != null && r.renamed[v] ? r.renamed[v] : v;
       // a saved value in another case is the same choice ("auto" saved before the box read "Auto")
-      const same = v != null && r.choices.find((c) => c.toLowerCase() === String(v).toLowerCase());
-      const val = same || v;
+      const same = cv != null && r.choices.find((c) => c.toLowerCase() === String(cv).toLowerCase());
+      const val = same || cv;
       if (same && same !== v) S.values[r.key] = same;
       const opts = r.choices.includes(String(val)) || !val ? r.choices : [String(val), ...r.choices];
       for (const c of opts) input.append(el("option", {value: c, text: c}));
@@ -441,6 +488,7 @@ function renderRow(r) {
         title: "Back to the LoRA output folder in Preferences", onclick: () => { input.value = ""; set(""); }}));
     }
     if (r.suffix) row.append(el("span", {class: "field-hint", text: r.suffix}));
+    if (explain) row.append(explain.btn);
     let actMsg = null;
     if (r.action === "write_captions") {          // the typed line as every photo's caption (Edit, Slider pairs)
       const w = writeCaptions(() => input.value);
@@ -451,7 +499,8 @@ function renderRow(r) {
     if (actMsg) wrap.append(actMsg);
     if (upStatus) wrap.append(upStatus);
   }
-  wrap.append(el("div", {class: "field-hint row-note", id: "note_" + r.key}));
+  wrap.append(el("div", {class: "field-hint row-note" + (r.note_table ? " note-table" : "") +
+    (r.note_info ? " note-info" : ""), id: "note_" + r.key}));
   const link = r.link ? el("a", {class: "inline-link", target: "_blank", rel: "noopener", href: r.link.href,
     text: r.link.text + " →"}) : null;      // a row's guide on GitHub, under its hint
   if (r.hint && r.hint_labels) {                  // one spaced line per choice, "Name: what it does" with the name bold
@@ -472,7 +521,18 @@ function renderRow(r) {
   if (link) wrap.append(el("div", {class: "field-hint"}, link));
   if (r.warn) wrap.append(el("div", {class: "field-hint tc-warn"}, r.warn, r.warn_link ? el("a", {class: "inline-link",
     target: "_blank", rel: "noopener", href: r.warn_link, text: " Best values: the Reddit discussion →"}) : ""));
+  if (explain) wrap.append(explain.box);
   return wrap;
+}
+
+// a row's longer help (FamilyOption.explain): an ⓘ beside its label opens it under the row; a blank line = a paragraph
+function explainParts(text) {
+  const box = el("div", {class: "row-explain", hidden: true});
+  for (const p of text.split("\n\n")) box.append(el("p", {text: p}));
+  const btn = el("button", {type: "button", class: "explain-btn", title: "What this does", "aria-label": "What this does",
+    "aria-expanded": "false"}, el("i"));
+  btn.addEventListener("click", () => { box.hidden = !box.hidden; btn.setAttribute("aria-expanded", String(!box.hidden)); });
+  return {btn, box};
 }
 
 // How often to preview: one sentence of boxes - "Every [N] epochs", then (ticked) "then from epoch [10], every
@@ -819,16 +879,38 @@ function optimizerPicked(prev, opt) {
   if (touched.length) syncInputs(touched);
 }
 
+// The Resume Training box (Memory section) holds a state: say so by Start, where it is seen before pressing it. A
+// state left there from an earlier run carried that run on by surprise (#317)
+function startResumeNote(live) {
+  const box = $("startResumeNote"), path = String(S.values.RESUME_TRAINING || "").trim();
+  const row = document.querySelector('.form-row[data-key="RESUME_TRAINING"]');
+  if (live || !path || !row || row.style.display === "none") { box.style.display = "none"; return; }
+  const name = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop(), m = name.match(/-(\d{6})-state$/);
+  box.style.display = "";
+  if (box.dataset.path === path) return;
+  box.dataset.path = path;
+  box.replaceChildren(
+    el("span", {text: m || /-state$/.test(name) ? `Start will carry on from ${name}` + (m ? ` (epoch ${Number(m[1])})` : "") +
+      ", not begin a new run: the Resume Training box holds it. " :
+      `The Resume Training box holds ${name}, which isn't a saved state: pick the state folder itself (named like ` +
+      "my_lora-000012-state), or clear it. "}),
+    el("button", {class: "btn btn-sm", type: "button", text: "Clear it: start a new run", onclick: () => {
+      S.values.RESUME_TRAINING = ""; syncInputs(["RESUME_TRAINING"]); saveStateSoon(); startResumeNote(false); }}));
+}
+
 function onValue(r, val) {
   const prev = S.values[r.key];
   S.values[r.key] = val;
   if (r.key === "FAMILY_PREVIEW_SMALL") S.values._chosen_FAMILY_PREVIEW_SMALL = true;   // the person's own choice: kept
   if (r.key === "OPTIMIZER_TYPE" && prev !== val) optimizerPicked(String(prev || ""), String(val || ""));
-  if (r.key === "__SAMPLE_LIVE" || (S.values.__SAMPLE_LIVE &&
+  if (!ctxIsLiveRun()) { /* the form isn't the run training: nothing of it goes to that run's previews */ }
+  else if (r.key === "__SAMPLE_LIVE" || (S.values.__SAMPLE_LIVE &&
       ["SAMPLE_PROMPT", "SAMPLE_SEED", "SAMPLE_WIDTH", "SAMPLE_HEIGHT", "SAMPLE_STEPS", "SAMPLE_CFG_SCALE",
        "FAMILY_TURBO_STRENGTH", "FAMILY_TURBO_ON", "SAMPLE_EVERY_N_EPOCHS", "SAMPLE_LATER", "SAMPLE_UNTIL_EPOCH",
        "SAMPLE_EVERY_AFTER", "FAMILY_PREVIEW_LOOK", "SAMPLE_CHECKPOINT"].includes(r.key))) sampleLiveSoon();
   if (r.key === "CAPTION_TRIGGER_WORD") { S.trigger = String(val).trim(); $("capTrigger").value = S.trigger; saveTriggerSoon(S.trigger); }
+  if (r.key === "LORA_NAME" && S.imageFolder && ["draft", "queue"].includes(ctxKind()))
+    saveFolderNameSoon(S.imageFolder, String(val || "").trim());
   const extra = r.sets && r.sets[val];            // a kind of training that also sets others (Fine-tune's LR)
   // Fine-tune sets Adafactor (#312): the LoRA optimizer is kept, and comes back when another kind is picked
   const ftOpt = (k) => !!(r.sets && r.sets[k] && "OPTIMIZER_TYPE" in r.sets[k]);
@@ -919,7 +1001,17 @@ async function refreshState() {
     }
     if (n) {
       if (n.tagName === "INPUT") { n.value = S.state.notes[k] || ""; return; }
-      if (n.classList.contains("note-lines")) {    // one line each, "Label: text" with the label bold (Subjects card)
+      if (n.classList.contains("note-table")) {   // "| a | b |" lines are a table's rows, other lines plain text
+        const lines = String(S.state.notes[k] || "").split("\n").filter(Boolean);
+        const rows = lines.filter((l) => l.startsWith("|"));
+        const cells = (l) => l.replace(/^\|\s*|\s*\|$/g, "").split(/\s*\|\s*/);
+        const table = rows.length ? el("table", {class: "note-grid"}, ...rows.map((l, i) => el("tr",
+          {class: l.startsWith("|!") ? "note-grid-flag" : ""}, ...cells(l.replace(/^\|!/, "|")).map((c) =>
+            el(i ? "td" : "th", {text: c}))))) : null;
+        n.replaceChildren(...lines.filter((l) => !l.startsWith("|")).slice(0, 1).map((l) => el("div", {text: l})),
+          ...(table ? [table] : []),
+          ...lines.filter((l) => !l.startsWith("|")).slice(1).map((l) => el("div", {text: l})));
+      } else if (n.classList.contains("note-lines")) {    // one line each, "Label: text" with the label bold (Subjects card)
         n.replaceChildren(...String(S.state.notes[k] || "").split("\n").filter(Boolean).map((line) => {
           const at = line.indexOf(": ");
           return at > 0 ? el("div", {}, el("b", {text: line.slice(0, at) + ": "}), line.slice(at + 2))
@@ -936,6 +1028,10 @@ async function refreshState() {
     const any = [...o.querySelectorAll(":scope > .row-advanced > .form-row[data-key]")].some((x) => !hidden.has(x.dataset.key));
     o.querySelector(":scope > .adv-toggle").style.display = any ? "" : "none";
     o.querySelector(":scope > .row-advanced").style.display = any ? "" : "none";
+  });
+  // a card's own fold shows while any of its rows can (the Regularisation dataset: Standard LoRA and LoKR only)
+  document.querySelectorAll(".form-fold").forEach((f) => {
+    f.style.display = [...f.querySelectorAll(".form-row[data-key]")].some((x) => !hidden.has(x.dataset.key)) ? "" : "none";
   });
   document.querySelectorAll(".section-card[data-section]").forEach((c) => {
     c.style.display = hidden.has(c.dataset.section) ? "none" : "";
@@ -1040,8 +1136,11 @@ function renderPrefs() {
   const host = $("prefsForm");
   host.innerHTML = "";
   if (S.pod) host.append(podCard());
+  const qt = qtGpuCard();
+  if (qt) host.append(qt);                 // between Theme (above) and Web UI
   host.append(webPortCard());
   if (!S.pod) host.append(networkCard());
+  if (!S.onPod && !pageIsElsewhere()) host.append(fileWindowCard());
   host.append(dataFolderCard());
   host.append(outputFolderCard());
   host.append(foldersCard());
@@ -1102,7 +1201,9 @@ function renderPrefs() {
         if (e.target.dataset.sure !== "1") { e.target.dataset.sure = "1"; e.target.textContent = "Reset? Click again"; return; }
         await api("/api/prefs", {reset: true});
         const pr = await api("/api/prefs");
-        S.set = pr.settings || {}; S.setAbs = pr.abs || {}; S.outputPref = pr.lora_output_dir || ""; S.outputDefault = pr.output_default;
+        S.set = pr.settings || {}; S.setAbs = pr.abs || {}; S.sageAttentionOption = !!pr.sageattention_option; S.rocm = !!pr.rocm;
+        S.studioAutosave = pr.studio_autosave || {};
+        S.outputPref = pr.lora_output_dir || ""; S.outputDefault = pr.output_default;
         renderPrefs();
       }})),
       el("div", {class: "field-hint", text: "Puts the folders and inference settings above back to Fizgig's defaults. " +
@@ -1212,6 +1313,7 @@ function foldersCard() {
     el("div", {class: "card-content"},
       settingRow("profiles_dir", "Profiles:", "Where the Profiler's reports go (Studio finds a LoRA's profile there).", "profiles inside Fizgig"),
       settingRow("cache_dir", "Cache:", "Cached latents and text encodings: each training folder gets its own folder in here.", "cache inside Fizgig"),
+      settingRow("studio_outputs_dir", "Studio outputs:", "Where Studio's Save buttons (and Save every render) put renders: pictures in images, clips in videos, songs in songs.", "Studio_Outputs inside Fizgig"),
       settingRow("input_lora_dir", "LoRA loading:", "Where the pickers for LoRAs start: Studio, Royale, Profiler, Extract, Context LoRA."),
       settingRow("input_ref_dir", "Reference images:", "Where the pickers for reference pictures start: Studio and Royale.")));
 }
@@ -1228,17 +1330,33 @@ function inferenceCard() {
   swap.addEventListener("change", () => api("/api/prefs", {changes: {inference_blocks_to_swap: swap.value}})
     .then(() => { S.set.inference_blocks_to_swap = swap.value; }));
   const int8 = el("input", {type: "checkbox"});
-  int8.checked = String(S.set.inference_int8 ?? "1") !== "0";
+  int8.checked = String(S.set.inference_int8 ?? (S.rocm ? "0" : "1")) !== "0";
   int8.addEventListener("change", () => api("/api/prefs", {changes: {inference_int8: int8.checked}})
     .then(() => { S.set.inference_int8 = int8.checked ? "1" : "0"; }));
+  const sage = el("input", {type: "checkbox"});
+  sage.checked = String(S.set.inference_sageattention ?? "0") === "1";
+  sage.addEventListener("change", async () => {
+    try {
+      await api("/api/prefs", {changes: {inference_sageattention: sage.checked}});
+      S.set.inference_sageattention = sage.checked ? "1" : "0";
+    } catch (e) { sage.checked = !sage.checked; showProblems([e.message]); }
+  });
+  const sageControls = S.sageAttentionOption ? [
+    el("label", {class: "checkbox-label"}, sage, " Force SageAttention for Krea 2 image generation"),
+    el("div", {class: "field-hint", text: "Krea 2 pictures (training previews, Studio, Royale, the Profiler) use the " +
+      "SageAttention the installer built for your card, from the next picture. Off by default. If pictures fail " +
+      "with it on, turn it off. Training keeps its own attention."})] : [];
   return el("div", {class: "section-card"}, el("div", {class: "card-title"}, el("span", {text: "Inference performance"})),
     el("div", {class: "card-desc", text: "For Studio, Royale, the Profiler and Extract. Block swap moves blocks to the CPU " +
       "between steps to save memory, at some speed. Training manages its own and ignores these."}),
     el("div", {class: "card-content"},
       el("div", {class: "field-row"}, el("span", {class: "field-label", text: "DiT block swap:"}), swap),
-      el("label", {class: "checkbox-label"}, int8, " INT8 fast inference (recommended)"),
-      el("div", {class: "field-hint", text: "On by default: same memory as fp8, near-identical pictures, previews only. " +
-        "Turn it off to use fp8."})));
+      el("label", {class: "checkbox-label"}, int8, S.rocm ? " INT8 fast inference" : " INT8 fast inference (recommended)"),
+      el("div", {class: "field-hint", text: S.rocm
+        ? "Off by default on AMD cards: there the model's stored fp8 file renders faster and uses far less memory " +
+          "(Krea 2 at 2048 x 2048 on an RX 9070 XT: about twice as fast, a quarter of the RAM). Previews only."
+        : "On by default: same memory as fp8, near-identical pictures, previews only. Turn it off to use fp8."}),
+      ...sageControls));
 }
 
 // where the LoRA and reference pickers start (Preferences > Other folders, else what they used before)
@@ -1561,6 +1679,35 @@ function welcomeShow(pr) {
   v.play().catch(() => {});
 }
 
+// prefs qt_disable_gpu → --disable-gpu for the app window from its next start: on Linux QTWEBENGINE_CHROMIUM_FLAGS (Qt
+// WebEngine), on Windows WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS (WebView2). The card shows on those two only
+function qtGpuCard() {
+  const G = S.qtGpu;
+  if (!G || S.onPod) return null;
+  const on = el("input", {type: "checkbox"});
+  on.checked = !!G.saved;
+  const say = el("div", {class: "field-hint"});
+  const base = "Keeps the app window off the GPU so it does not share VRAM " +
+    "with training, and can stop some setups where the window crashes or stays blank. Used from the next start (close Fizgig and open it again; not a browser tab).";
+  const paint = () => {
+    say.textContent = (G.changed ? "Saved: restart Fizgig for it to apply. " : "") + base;
+  };
+  on.addEventListener("change", async () => {
+    try {
+      await api("/api/prefs", {changes: {qt_disable_gpu: on.checked}});
+      G.saved = on.checked; G.changed = true; paint();
+    } catch (e) { on.checked = G.saved; say.textContent = e.message; }
+  });
+  paint();
+  return el("div", {class: "section-card"},
+    el("div", {class: "card-title"}, el("span", {text: "App window"})),
+    el("div", {class: "card-desc", text: "The Fizgig desktop window (WebView2 on Windows, Qt WebEngine on Linux)."}),
+    el("div", {class: "card-content"},
+      el("div", {class: "field-row"},
+        el("label", {class: "checkbox-label"}, on, " Disable GPU for the app window")),
+      say));
+}
+
 // the web UI's password (prefs web_password, the desktop's): empty = this machine only; set = other devices log in
 function webPasswordRows() {
   if (S.onPod) return [el("div", {class: "field-hint", text: "Password: this pod's FIZGIG_PASSWORD from the template, or the " +
@@ -1650,6 +1797,24 @@ function firewallRow() {
   return box;
 }
 
+// Choose…: Fizgig's own chooser or this computer's Open window (prefs native_file_window; off by default on Windows,
+// #387). Shown only on the machine running Fizgig: a pod or another device always gets Fizgig's chooser
+function fileWindowCard() {
+  const on = el("input", {type: "checkbox"});
+  on.checked = String(S.set.native_file_window) === "1";
+  on.addEventListener("change", () => api("/api/prefs", {changes: {native_file_window: on.checked}})
+    .then(() => { S.set.native_file_window = on.checked ? "1" : "0"; nativePickOff = false; })
+    .catch((e) => { on.checked = !on.checked; showProblems([e.message]); }));
+  return el("div", {class: "section-card"}, el("div", {class: "card-title"}, el("span", {text: "Choose… buttons"})),
+    el("div", {class: "card-desc", text: "Which window opens when you press Choose… to pick a file or folder."}),
+    el("div", {class: "card-content"},
+      el("label", {class: "checkbox-label"}, on, " Use this computer's own Open window"),
+      el("div", {class: "field-hint", text: "Off: Fizgig's chooser, with buttons that go straight to your training " +
+        "data, your trained LoRAs and the Fizgig folder. On: the Open and folder windows of Windows (or " +
+        "your desktop), with its own shortcuts. Off by default on Windows. A pod, or this page opened from another " +
+        "device, always uses Fizgig's chooser."})));
+}
+
 // what Fizgig does on the network by itself (issue #236): finding your other computers and being found by them (a
 // broadcast on the local network while the Helpers or Pods tab is open, and an answer to theirs), and the release check
 function networkCard() {
@@ -1732,6 +1897,7 @@ function checkModels() {
 
 // ---- saved state -------------------------------------------------------------------------------------------
 function saveState() {
+  if (ctxKind() !== "draft") return;                // another job is on show: your own setup is kept as it was
   S.all[S.family] = S.values;
   // only the model on show: another open page (a phone, another tab) keeps the models it changed
   api("/api/state", {family: S.family, image_folder: S.imageFolder,
@@ -1778,8 +1944,10 @@ async function start(path, body) {
     if (r.warnings && r.warnings.length) { showWarnings(r.warnings, body || {}); return; }
     if (r.fetching) { S.fetchStart = true; watchFetch(); return; }    // the model isn't here yet: it downloads first
     showProblems(r.problems || (r.error ? [r.error] : []));    // stays up: the run line below refreshes itself
+    if (r.queued && r.note) $("runStatus").textContent = r.note;   // waits for Studio's render, first in the queue
     // the form went to a run that started: it isn't the queued run being edited any more (Save to queue would have
     // put this run's settings in its place)
+    if (r.ok && S.viewJob && !S.editQueue) viewJob(null);   // a run started: the gallery follows it
     if (r.ok && S.editQueue) {
       queueEditing(null);
       $("runStatus").textContent = "Started. The queued run you were editing is left as it was.";
@@ -1823,7 +1991,10 @@ async function resumeClick() {
   const say = diff.map((k) => `${SIZE_KEYS[k]} ${was[k] || "?"} → ${S.values[k]}`).join(", ");
   const go = (body) => async () => {
     box.style.display = "none";
-    try { const x = await api("/api/resume", {...body, samples}); showProblems(x.problems || (x.error ? [x.error] : [])); }
+    try {
+      const x = await api("/api/resume", {...body, samples}); showProblems(x.problems || (x.error ? [x.error] : []));
+      if (x.queued && x.note) $("runStatus").textContent = x.note;     // waits for a Studio render, then resumes
+    }
     catch (e) { showProblems([e.message]); }
     pollRun();
   };
@@ -1843,14 +2014,16 @@ function stopConfirmReset() {
   if (STOP_CONFIRM.timer) clearTimeout(STOP_CONFIRM.timer);
   STOP_CONFIRM.timer = null;
   const b = $("btnStop");
-  if (b) { b.textContent = "Stop"; b.title = ""; }
+  if (b) { b.textContent = b.dataset.idle || "Stop"; b.title = ""; }
 }
 const RUN_LABELS = {idle: "Idle", starting: "Starting", running: "Running", pausing: "Pausing", paused: "Paused",
                     completed: "Finished", failed: "Failed", stopped: "Stopped", moved: "Moved"};
 
 async function pollRun() {
   try { S.run = await api("/api/run"); } catch (e) { return; }
+  startupOffer();
   resumeMarks();
+  jobPillShow();
   runSummary();
   if (training() !== S.wasTraining) {             // the LoRA lists' Studio buttons show only between runs
     if (S.wasTraining !== undefined && $("tab-training").classList.contains("active")) loadCheckpoints();
@@ -1861,7 +2034,7 @@ async function pollRun() {
   $("podStopKeep").textContent = ps.counting ? "Keep the pod running" : "OK";      // a result note: dismissed
   $("podStopText").textContent = ps.counting ? `Stopping this pod in ${ps.left} s so it stops billing.` : ps.note || "";
   const r = S.run, live = r.running || r.state === "starting";
-  liveNote(live);
+  liveNote(live && ctxIsLiveRun());
   $("runPodNote").style.display = S.onPod && live ? "" : "none";     // a pod's run doesn't need this page open
   const label = RUN_LABELS[r.state] || r.state;
   $("runStatus").textContent = r.lora ? `${label}: ${r.lora}${r.stage ? " · " + r.stage : ""}` : label;
@@ -1871,13 +2044,18 @@ async function pollRun() {
   $("runCardBadge").dataset.state = r.state;
   showProgress(r.progress, r.state, r.lora, r.stage);
   const moveBusy = !!(r.move && ["moving", "back", "moved"].includes(r.move.state));
-  $("btnStart").disabled = live || moveBusy || !!S.starting;
+  $("btnStart").disabled = live || moveBusy || !!S.starting || ["run", "capjob"].includes(ctxKind());
+  startResumeNote(live);
   $("btnPause").disabled = !r.running;
   // a model that can't pause (a RefMod is made in one go): no Pause button for its runs
   const runFam = S.schema.families.find((f) => f.key === (r.family || S.family)) || {};
   $("btnPause").style.display = runFam.no_pause ? "none" : "";
-  $("btnStop").disabled = !live;
-  if (!live) stopConfirmReset();                    // run ended: Stop goes back to one plain button
+  // a paused run holds the queue: Stop paused run ends the pause (its saves stay; Continue on its card carries it on)
+  const heldPause = !live && r.state === "paused" && !!r.resume && !moveBusy;
+  $("btnStop").dataset.idle = heldPause ? "Stop paused run" : "Stop";
+  $("btnStop").disabled = !live && !heldPause;
+  if (!live && !heldPause) stopConfirmReset();      // run ended: Stop goes back to one plain button
+  else if (!STOP_CONFIRM.timer) $("btnStop").textContent = $("btnStop").dataset.idle;
   $("btnResume").style.display = !live && r.resume && !moveBusy ? "" : "none";
   renderWebQueue(r.web_queue || {items: []});
   queueSummary(r.web_queue || {items: []}, r);
@@ -2172,19 +2350,22 @@ function renderWebQueue(q) {
   host.innerHTML = "";
   items.forEach((it, i) => host.append(el("div", {class: "checkpoint-row queue-row"},
     el("span", {class: "checkpoint-name", text: `${i + 1}. ${it.lora}`}),
-    el("span", {class: "field-hint", text: `${famName(it.family)} · ${it.image_folder} · queued ${it.queued_at}` +
+    el("span", {class: "field-hint", text: it.kind === "captions" ? `AI captions · ${it.image_folder} · queued ${it.queued_at}` :
+      `${famName(it.family)} · ${it.image_folder} · queued ${it.queued_at}` +
       (it.continues ? " · continues from its last save" : "")}),
     el("span", {class: "queue-actions"},
       el("button", {class: "btn btn-sm", text: "↑", title: "Earlier", disabled: i === 0,
         onclick: () => api("/api/queue/move", {id: it.id, delta: -1}).then(pollRun)}),
       el("button", {class: "btn btn-sm", text: "↓", title: "Later", disabled: i === items.length - 1,
         onclick: () => api("/api/queue/move", {id: it.id, delta: 1}).then(pollRun)}),
+      it.kind === "captions" ? el("button", {class: "btn btn-sm", text: "Edit",
+        title: "Show its settings on the Captions tab; Save to queue there keeps a change, in its place",
+        onclick: () => ctxSwitch({kind: "capjob", id: it.id}).then(() => showTab("captions"))}) :
       el("button", {class: "btn btn-sm", text: "Edit",
         title: "Load its settings into the form on the Training tab; Save to queue puts them back in its place",
         onclick: async () => {
           try {
-            await loadIntoForm(await api("/api/queue/item?id=" + encodeURIComponent(it.id)));
-            queueEditing({id: it.id, n: i + 1, lora: it.lora});
+            await ctxSwitch({kind: "queue", id: it.id});
             showTab("training");
             $("runStatus").textContent = `Editing queued run ${i + 1} (${it.lora}): change what you like, then Save to queue.` +
               (it.continues ? " It still continues from its last save, so keep its LoRA name and output folder." : "");
@@ -2294,12 +2475,20 @@ function runSummary() {
     cell("Training", r.training_at && end ? dur(end - r.training_at) : ""),
     cell("Total", r.started_at && end ? dur(end - r.started_at) : ""),
     cell("Speed", p.speed), cell("Epoch", p.epoch ? `${p.epoch} of ${p.total_epochs}` : ""),
+    live && epochStepsLeft(p) ? cell("Steps left in epoch", epochStepsLeft(p)) : null,
     cell("Peak VRAM", live ? gb(s.vram_peak) : ""), cell(live ? "Time left" : "Steps",
       live ? p.eta : (p.total_steps ? `${p.step} of ${p.total_steps}` : "")),
   ]);
   const lk = S.likeSummary;
+  const lrCell = cell("Learning rate", p.lr);
+  if (String(v.OPTIMIZER_TYPE || "").toLowerCase() === "automagic4") lrCell.title = "Automagic v4 sets its own " +
+    "rate and slows each weight's step by how sensitive that weight is. This is its working rate: its rate times " +
+    "that slowdown on average, so the weights' real movement. The epoch lines in the log give both parts.";
+  const brakedCell = p.braked ? cell("Weights braked", p.braked + "%") : null;   // Automagic v4 only
+  if (brakedCell) brakedCell.title = "The share of weights Automagic v4 is slowing right now because they are more " +
+    "sensitive than its reference. The epoch lines in the log give each group's reference.";
   const learning = sec("Learning", [
-    cell("Learning rate", p.lr), cell("Grad norm", p.grad_norm), cell("Loss", p.loss),
+    lrCell, brakedCell, cell("Grad norm", p.grad_norm), cell("Loss", p.loss),
     lk ? cell("Likeness", `${Math.round(lk.now * 100)}% (epoch ${lk.epoch})` +
       (lk.bestEpoch !== lk.epoch ? ` · best ${Math.round(lk.best * 100)}% at ${lk.bestEpoch}` : "")) : null,
   ]);
@@ -2353,6 +2542,13 @@ function sideSpark(d) {
   box.title = `Loss, smoothed: ${ys[ys.length - 1].toFixed(4)} now`;
 }
 
+// the steps left in the epoch that is training ("12 of 40"), or "" when the run's steps don't divide into its epochs
+function epochStepsLeft(p) {
+  const total = Number(p && p.total_steps) || 0, epochs = Number(p && p.total_epochs) || 0, epoch = Number(p && p.epoch) || 0;
+  if (!total || !epochs || !epoch || total % epochs) return "";
+  const per = total / epochs, done = Number(p.step) - (epoch - 1) * per;
+  return done >= 0 && done <= per ? `${per - done} of ${per}` : "";
+}
 // the run's figures (the same from a web run and from a desktop run): the bar, the tiles, the sidebar
 function showProgress(p, state, name, extraNote) {
   const pct = p ? p.percent : (["completed"].includes(state) ? 100 : 0);
@@ -2366,6 +2562,7 @@ function showProgress(p, state, name, extraNote) {
   if (p) {
     tile("Epoch", p.epoch ? `${p.epoch} / ${p.total_epochs}` : "");
     tile("Step", p.total_steps ? `${p.step} / ${p.total_steps}` : "");
+    if (["running", "pausing"].includes(state)) tile("Left in epoch", epochStepsLeft(p));
     tile("Speed", p.speed);
     tile("Loss", p.loss);
     tile("Time left", p.eta);
@@ -2387,13 +2584,39 @@ function previewLabel(it) {
   return [`Epoch ${it.epoch}`, `Prompt ${it.idx + 1}`, it.strength != null && `strength ${it.strength}`]
     .filter(Boolean).join(" · ");
 }
+// a star on a preview (web/stars.py): kept with the previews; the checkpoint lists star that epoch's checkpoint
+function starButton(it, fig) {
+  if (!it.path) return null;
+  const b = el("button", {class: "star-btn", type: "button"});
+  const show = () => {
+    b.textContent = it.starred ? "★" : "☆";
+    b.title = it.starred ? "Starred - click to unstar" : "Star this preview (its epoch's checkpoint gets a star too)";
+    b.setAttribute("aria-pressed", it.starred ? "true" : "false");
+    fig.classList.toggle("starred", !!it.starred);
+  };
+  b.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    e.preventDefault();
+    try {
+      const r = await api("/api/stars", {path: it.path, on: !it.starred});
+      it.starred = r.starred;
+      show();
+      if ($("checkpoints")) loadCheckpoints();
+    } catch (err) { b.textContent = "!"; b.title = `Couldn't star it: ${err.message}`; }
+  });
+  show();
+  return b;
+}
 function previewFigure(it, prompts, eager, byEpoch) {
   // its own epoch's prompt (recorded by the trainer, so a mid-run change shows), else the run's
   const own = byEpoch && it.epoch != null && byEpoch[String(it.epoch)];
   const prompt = it.idx == null ? "" : (own && own[it.idx]) || (prompts ? prompts[it.idx] : "");
-  return withMode(el("figure", {class: "gallery-item", title: it.name}, mediaFor(it, eager && eager.has(it)),
+  const fig = withMode(el("figure", {class: "gallery-item", title: it.name}, mediaFor(it, eager && eager.has(it)),
     el("figcaption", {}, el("b", {text: previewLabel(it)}), prompt ? el("span", {class: "preview-prompt", text: prompt, title: prompt}) : null,
       el("span", {class: "preview-file", text: it.name}), it.lora ? studioButton(it.lora, it.family) : null)), it);
+  const star = starButton(it, fig);
+  if (star) fig.append(star);
+  return fig;
 }
 // the family's line on how this preview was made (the run's record), shown over it in the lightbox
 function withMode(fig, it) {
@@ -2415,9 +2638,13 @@ function previewGrid(items, prompts, eager) {
       el("th", {class: "prompt-head"}, el("b", {text: `Prompt ${i + 1}`}),
         prompts[i] ? el("span", {class: "preview-prompt", text: prompts[i], title: prompts[i]}) : null),
       ...epochs.map((e) => { const it = at.get(e + ":" + i);
-        return el("td", {}, it ? withMode(el("figure", {class: "gallery-item", title: it.name}, mediaFor(it, eager && eager.has(it)),
+        if (!it) return el("td", {});
+        const fig = withMode(el("figure", {class: "gallery-item", title: it.name}, mediaFor(it, eager && eager.has(it)),
           el("figcaption", {class: "visually-hidden"}, el("b", {text: previewLabel(it)}),
-            prompts[i] ? el("span", {text: " · " + prompts[i]}) : null)), it) : null); })));
+            prompts[i] ? el("span", {text: " · " + prompts[i]}) : null)), it);
+        const star = starButton(it, fig);
+        if (star) fig.append(star);
+        return el("td", {}, fig); })));
   }
   // a second scroll bar over the grid, in step with the one under it (a long grid puts that one far down the page)
   const wrap = el("div", {class: "gallery prompt-grid-wrap"}, table);
@@ -2446,27 +2673,38 @@ async function galleryRefresh() {
 }
 
 async function loadGallery() {
-  const out = S.run.output_dir || S.values.LORA_OUTPUT_DIR || S.outputDefault;   // an empty box = the default folder
+  // a job loaded into the form (Edit on a queued run, Start again) is the one shown, until Back to the run training
+  // now or a run starts; otherwise the run training now (or the last one)
+  // a loaded job that is the run training now (Continue loads it too) is simply the run now
+  if (S.viewJob && S.viewJob.lora === (S.run && S.run.lora) && training()) { S.viewJob = null; jobPillShow(); }
+  const vj = S.viewJob;
+  const out = (vj && vj.output_dir) || S.run.output_dir || S.values.LORA_OUTPUT_DIR || S.outputDefault;   // empty = default
   const host = $("gallery");
   if (!out) { host.innerHTML = ""; $("galleryControls").style.display = "none"; return; }
   const sep = out.includes("\\") ? "\\" : "/";
   const dir = out + sep + "sample";
-  // the run picked here stays picked until another run starts
-  const cur = currentRunName();
+  // the run picked here stays picked until another run starts (or another job is loaded)
+  const cur = vj ? vj.lora : currentRunName();
   if (S.galleryFor !== cur) { S.galleryRun = ""; S.galleryFor = cur; }
   const want = S.galleryRun || cur;
   const get = (run) => api(`/api/samples?dir=${encodeURIComponent(dir)}&run=${encodeURIComponent(run)}`)
     .catch(() => ({items: [], runs: [], prompts: []}));
   let g = await get(want);
   let run = want;
-  if (!g.items.length && g.runs.length && !g.runs.includes(want)) { run = g.runs[0]; g = await get(run); }
+  // a loaded job with no previews yet shows none, not another run's
+  if (!vj && !g.items.length && g.runs.length && !g.runs.includes(want)) { run = g.runs[0]; g = await get(run); }
+  // the shown run's own training folder (its record), for its likeness photos and Style score; a run Fizgig has no
+  // record of falls back to the training folder set now, as before
+  S.galDataset = g.dataset || (run === currentRunName() ? S.imageFolder || "" : "");
   previewMode(g.preview_mode);
   S.galleryLabels = {run, labels: g.preview_labels || {}};        // the lightbox's line per epoch (previewFigure)
   const sel = $("galleryRun");
   sel.innerHTML = "";
   // "this run" while it trains; once it has ended it is the last run
   const R = S.run || {}, liveNow = !!(R.running || ["starting", "running", "pausing"].includes(R.state));
-  for (const r of g.runs) sel.append(el("option", {value: r, text: r + (r === cur ? (liveNow ? " (this run)" : " (last run)") : "")}));
+  for (const r of g.runs) sel.append(el("option", {value: r, text: r + (r === cur ?
+    (vj ? " (loaded)" : liveNow ? " (this run)" : " (last run)") : "")}));
+  if (vj && !g.runs.includes(run)) sel.append(el("option", {value: run, text: run + " (loaded, no previews yet)"}));
   sel.value = run;
   $("galleryControls").style.display = g.runs.length ? "" : "none";
   const view = S.galleryView || "list";
@@ -2476,7 +2714,7 @@ async function loadGallery() {
   const sig = [run, view, training(), ...g.items.map((it) => it.name + "@" + it.time)].join("|");
   const playing = [...host.querySelectorAll("video, audio")].some((m) => !m.paused);
   if (S.gal && S.gal.sig === sig || (playing && S.gal && S.gal.run === run)) {
-    likenessShow(dir, g.items, run, view); styleShow(dir, g.items); return; }
+    likenessShow(dir, g.items, run, view); styleShow(dir, g.items, run); return; }
   host.innerHTML = "";
   host.classList.toggle("gallery-as-grid", view === "grid");
   // the newest epoch's clips download at once (the ones you'll play); the rest when the pointer comes to them
@@ -2488,12 +2726,413 @@ async function loadGallery() {
     host.append(previewFigure(withLora(it, g.loras, S.fam && S.fam.key), g.prompts || [], eager, g.epoch_prompts));
   S.gal = {items: g.items, run, sig};
   likenessShow(dir, g.items, run, view);
-  styleShow(dir, g.items);
+  styleShow(dir, g.items, run);
   const others = g.runs.filter((r) => r !== run).length;
-  $("galleryInfo").textContent = g.items.length ?
+  const info = g.items.length ?
     `${g.items.length} preview${g.items.length === 1 ? "" : "s"} of ${run} in ${dir}` +
     (others ? ` · ${others} other run${others === 1 ? "" : "s"} have previews here too (pick one above)` : "") :
-    "No previews yet. They appear here as the run makes them.";
+    vj ? `No previews of ${run} yet.` : "No previews yet. They appear here as the run makes them.";
+  $("galleryInfo").replaceChildren(info, ...(vj ? [" · ", el("b", {text: "Showing the job you loaded."}), " ",
+    el("a", {href: "#", text: "Back to the run training now", onclick: (e) => { e.preventDefault(); viewJob(null); }})] : []));
+}
+
+// ---- the job the tabs show, and the pill that switches it --------------------------------------------------------
+// S.ctx: {kind: "draft"} - what you are setting up (the folder selected on Start, the form as you left it); {kind:
+// "run", key, lora} - the run training now, to look at (its settings can't be changed); {kind: "queue", id, n, lora}
+// - a queued run, to look at or change (Save to queue keeps the changes). The view follows you across the Start, Image
+// Prep, Captions, Samples and Training tabs. While another job is on show your own setup is kept aside (S.draft) and
+// nothing of the job is saved over it.
+const ctxKind = () => (S.ctx && S.ctx.kind) || "draft";
+// the run's own record names it (a pause and its Resume keep one record), else its name and start
+const runKey = (r) => (r && r.lora ? String(r.history_id || `${r.lora}|${r.started_at || ""}`) : "");
+// the job behind the pill: a run training, or one paused (it is still that job, waiting for Resume)
+const paused = () => !!(S.run && S.run.state === "paused" && S.run.lora);
+const jobAlive = () => training() || paused();
+const baseName = (p) => String(p || "").replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+const CTX_TABS = ["start", "prep", "captions", "samples", "training"];
+const activeTab = () => ((document.querySelector(".tab-panel.active") || {}).id || "").replace(/^tab-/, "");
+
+// a job's model, training folder and settings into the form, saved nowhere (values: exactly these, for your own setup)
+async function ctxLoad(s, exact) {
+  if (s.family && s.family !== S.family) await chooseFamily(s.family);
+  const kept = Object.fromEntries(Object.entries(s.values || {}).filter(([, v]) => v != null));
+  S.values = exact ? {...(s.values || {})} : {...S.values, ...kept};
+  if (!exact && !("FAMILY_TURBO_STRENGTH" in kept)) delete S.values.__turbo_live;
+  if (s.image_folder !== undefined && s.image_folder !== S.imageFolder) {
+    $("imageFolder").value = s.image_folder || ""; S.imageFolder = s.image_folder || "";
+    await loadTrigger(); lookForget();
+  }
+  renderSections("samples", $("samplesForm"));
+  renderSections("training", $("trainingForm"));
+  await refreshState();
+}
+
+// the form is the run training now: the run on show, or your own setup when that is what is training. Only then
+// does a change on the Samples tab go to the run's next previews
+const ctxIsLiveRun = () => training() && ((ctxKind() === "run" && !(S.ctx || {}).ended) || (ctxKind() === "draft" && ctxSetupIsRun()));
+
+// the run on show can be looked at, not changed: its training settings, the model and preset pickers and the Start
+// tab's folder. Its Samples tab stays changeable: the prompts and preview settings go to its next previews
+function ctxLock() {
+  // paused: nothing is locked. What a Resume takes from the form (the previews, the size, block swap, the save
+  // schedule, the learning rate) is changed here, on the paused run's own settings
+  // a queued caption job on show: nothing to train (its folder is on the Start tab), so the same parts are looked at
+  const capjob = ctxKind() === "capjob";
+  const on = (ctxKind() === "run" && training()) || capjob;
+  const parts = [$("trainingForm"), $("datasetsCard"), $("imageFolder").closest(".section-card"),
+    ...document.querySelectorAll(".preset-row"), ...[...document.querySelectorAll(".family-pick")].map((x) => x.parentElement)];
+  for (const p of parts) if (p) p.inert = on;
+  for (const id of ["btnQueue", "btnCheck"]) $(id).disabled = on;
+  if (capjob) $("btnStart").disabled = true;
+  capJobButtons();
+  document.body.classList.toggle("ctx-view", ctxKind() !== "draft");
+}
+
+// the open tab's content again, for the job now on show
+function ctxRefreshTab() {
+  const t = activeTab();
+  if (t === "captions") loadCaptions();
+  if (t === "prep") loadPrep();
+  if (t === "samples") loadGallery();
+  if (t === "training") loadCheckpoints();
+}
+
+// switch the view: {kind: "draft"}, {kind: "run"} (the run training now) or {kind: "queue", id}
+async function ctxSwitch(to) {
+  if (S.ctxBusy) return;
+  S.ctxBusy = true;
+  jobPillMenu(false);
+  try {
+    const from = ctxKind();
+    if (from === "draft" && to.kind !== "draft") {
+      if (S.saveWaiting) { S.saveWaiting = false; saveState(); }        // your setup as it is now, kept
+      // ...and your Captions tab as it is now (a queued caption job puts its own settings there)
+      S.draft = {family: S.family, values: {...S.values}, image_folder: S.imageFolder, all: {...S.all},
+        cap: capSettings(), addLine: $("capAddLine").checked};
+      api("/api/state", {captions: S.draft.cap}).catch(() => {});
+    }
+    const mine = S.draft ? {cap: S.draft.cap, addLine: S.draft.addLine} : null;
+    if (from === "queue") queueEditing(null);                            // an edit not saved is left as it was
+    if (to.kind === "capjob") {                    // a queued caption job: its folder and Captions tab settings
+      const items = (S.run.web_queue && S.run.web_queue.items) || [], n = items.findIndex((i) => i.id === to.id) + 1;
+      const item = await api("/api/queue/item?id=" + encodeURIComponent(to.id));
+      if (from !== "draft" && from !== "capjob" && S.draft) {   // from a run on show: your own setup in the form again
+        S.ctx = {kind: "loading"};
+        S.all = S.draft.all;
+        await ctxLoad(S.draft, true);
+        S.all[S.family] = S.values;
+      }
+      S.ctx = {kind: "capjob", id: to.id, n, lora: (items[n - 1] || {}).lora || item.lora || ""};
+      await capJobShow(item);
+      S.viewJob = null;
+    } else if (to.kind === "run" && jobAlive()) {
+      S.ctx = {kind: "run", key: runKey(S.run), lora: S.run.lora};
+      await ctxLoad({family: S.run.family, values: S.run.values, image_folder: S.run.image_folder});
+      S.values.__SAMPLE_LIVE = true;                 // a change on its Samples tab goes to its next previews
+      syncInputs(["__SAMPLE_LIVE"]);
+      S.viewJob = null;
+    } else if (to.kind === "queue") {
+      const items = (S.run.web_queue && S.run.web_queue.items) || [], n = items.findIndex((i) => i.id === to.id) + 1;
+      const item = await api("/api/queue/item?id=" + encodeURIComponent(to.id));
+      const lora = (items[n - 1] || {}).lora || (item.values || {}).LORA_NAME || "";
+      S.ctx = {kind: "queue", id: to.id, n, lora};
+      await ctxLoad(item);
+      S.viewJob = {lora: S.values.LORA_NAME || "", output_dir: S.values.LORA_OUTPUT_DIR || S.outputDefault || ""};
+      queueEditing({id: to.id, n, lora});
+    } else {
+      S.ctx = {kind: "draft"};
+      const d = S.draft;
+      S.draft = null;
+      if (d) {
+        S.ctx = {kind: "loading"};                // nothing is saved while your setup goes back into the form
+        S.all = d.all;
+        await ctxLoad(d, true);
+        S.all[S.family] = S.values;
+        S.ctx = {kind: "draft"};
+      }
+      S.viewJob = null;
+    }
+    if (from === "capjob" && ctxKind() !== "capjob") await capMineBack(mine);   // your own Captions tab settings back
+    S.galleryRun = ""; S.gal = null;
+  } catch (e) {
+    $("runStatus").textContent = e.message;
+    if (ctxKind() !== "draft" && !S.draft) S.ctx = {kind: "draft"};
+    if (S.capViewing && ctxKind() !== "capjob") await capMineBack(mine).catch(() => {});
+  } finally {
+    S.ctxBusy = false;
+  }
+  ctxLock();
+  jobPillShow();
+  ctxRefreshTab();
+}
+
+// your own setup IS the run training now (you pressed Start on it and haven't set up anything else since): then
+// there is one job to show, not two, and the list has no entry of its own for the setup
+function ctxSetupIsRun() {
+  if (!jobAlive()) return false;
+  const d = S.draft || {image_folder: S.imageFolder, values: S.values || {}};
+  return (d.image_folder || "") === (S.run.image_folder || "") && ((d.values || {}).LORA_NAME || "") === (S.run.lora || "");
+}
+
+// each status poll: the job on show ended, or a queued one on show started or left the queue
+function ctxTick() {
+  const c = S.ctx = S.ctx || {kind: "draft"};
+  if (S.ctxBusy) return;
+  const liveKey = jobAlive() ? runKey(S.run) : "";
+  if (c.kind === "run") {
+    if (liveKey !== c.key) { c.ended = true; c.next = liveKey ? S.run.lora : ""; }
+  } else if (c.kind === "queue") {
+    const items = (S.run.web_queue && S.run.web_queue.items) || [], at = items.findIndex((i) => i.id === c.id);
+    if (at >= 0) c.n = at + 1;
+    else if (liveKey && S.run.lora === c.lora) ctxSwitch({kind: "run"});      // its turn came: it is the run now
+    else ctxSwitch({kind: "draft"});
+  } else if (c.kind === "capjob") {
+    // its turn came (or it was removed): your own setup again; the Captions tab shows its progress as it captions
+    const items = (S.run.web_queue && S.run.web_queue.items) || [], at = items.findIndex((i) => i.id === c.id);
+    if (at >= 0) c.n = at + 1;
+    else ctxSwitch({kind: "draft"});
+  } else if (c.kind === "draft") {
+    // your setup was the run training: when that run ends, the pill says so, as for any job on show
+    if (ctxSetupIsRun()) { c.key = liveKey; c.lora = S.run.lora; c.ended = false; }
+    else if (c.key && liveKey !== c.key) { c.ended = true; c.next = liveKey ? S.run.lora : ""; c.key = ""; }
+  }
+}
+
+// a change of tab after the job on show finished: on to the run that followed it, else back to your own setup
+function ctxOnTab() {
+  const c = S.ctx;
+  if (!c || !c.ended || S.ctxBusy) return;
+  if (jobAlive()) ctxSwitch({kind: "run"});
+  else if (c.kind === "run") ctxSwitch({kind: "draft"});
+  else { c.ended = false; c.next = ""; jobPillShow(); }
+}
+
+// the pill: names the job on show; a press opens the list of jobs to switch to (a sheet from the bottom on a phone).
+// It pulses when the job on show has finished, until you switch
+function jobPillShow() {
+  const p = $("jobPill");
+  if (!p) return;
+  ctxTick();
+  ctxLock();                                   // a run that paused (or resumed) while on show: its form opens (or locks)
+  const c = S.ctx, live = jobAlive() && S.run && S.run.lora;
+  const items = (S.run && S.run.web_queue && S.run.web_queue.items) || [];
+  const show = !!live || items.length > 0 || c.kind !== "draft" || !!c.ended;
+  p.style.display = show ? "" : "none";
+  if (!show) { jobPillMenu(false); return; }
+  if (S.pillPlace && !p.classList.contains("dragging")) S.pillPlace();
+  // Always "Viewing: <what the tabs show>": a job's name, or "not yet queued" (the form is no job yet). After it,
+  // what that is doing (training, paused, queued 2, finished) - or, when it is no job yet, what is going on meanwhile
+  const same = ctxSetupIsRun(), doing = paused() ? "paused" : "training";
+  const [name, state] = c.ended ? [c.lora, "finished"] :
+    c.kind === "run" ? [c.lora, doing] :
+    c.kind === "queue" || c.kind === "capjob" ? [c.lora, `queued ${c.n || ""}`.trim()] :
+    same ? [S.run.lora, doing] :
+    // not a job yet: beside it, what is going on - the run training (or paused), then how many wait behind it
+    ["not yet queued", [live ? `${paused() ? "Paused" : "Training"}: ${S.run.lora}` : "",
+      items.length ? `${items.length} queued` : ""].filter(Boolean).join(" · ")];
+  p.classList.toggle("attention", !!c.ended);
+  $("jobPillText").replaceChildren(el("span", {class: "job-pill-label"}, el("b", {text: "Viewing: "}), name || "",
+    el("span", {class: "job-pill-state", text: " · " + state})), el("span", {class: "job-pill-caret", text: "▾"}));
+  $("jobPillText").title = c.ended
+    ? `${c.lora} is finished` + (c.next ? `, and ${c.next} is training. Press to switch.` : ".")
+    : c.kind === "capjob" ? "The queued caption job these tabs show: its settings are on the Captions tab. Press to switch."
+    : (c.kind === "draft" && !same ? "These tabs show a run that is not yet queued or started. Press to look at a job instead."
+    : "The job these tabs show. Press to switch to another, or back to the normal view.") +
+      (window.innerWidth > 900 ? " Drag it to move it; double-click puts it back." : "");
+  // the line at the top of each tab saying whose content it is, while it is another job's than your own setup
+  const say = c.kind === "run" ? (c.ended ? `${c.lora} is finished` + (c.next ? `, and ${c.next} is training now.` : ".") +
+      " These tabs still show it until you change tab or switch with the pill."
+      : paused() ? `Showing the paused run: ${c.lora}. Change here what Resume should take up: the previews, the size, ` +
+        "block swap, the save schedule and the learning rate go with the resume."
+      : `Showing the run training now: ${c.lora}. Its training settings can be looked at, not changed; a change on ` +
+        "the Samples tab goes to its next previews.") :
+    c.kind === "queue" ? `Showing queued run ${c.n}: ${c.lora}. Changes are kept with Save to queue.` : "";
+  // a queued caption job: its settings are on the Captions tab; the other tabs show its folder, nothing to change
+  const capSay = (t) => t === "captions"
+    ? `Showing queued caption job ${c.n}: ${c.lora}. Change its settings here; Save to queue keeps them, in its place.`
+    : `Showing queued caption job ${c.n}: its folder, ${baseName(S.imageFolder)}. A caption job has no training ` +
+      "settings: its own are on the Captions tab. The pill switches back.";
+  for (const t of CTX_TABS) {
+    const panel = $("tab-" + t);
+    if (!panel) continue;
+    let line = panel.querySelector(":scope > .ctx-line");
+    if (!line) { line = el("div", {class: "ctx-line"}); panel.prepend(line); }
+    const text = c.kind === "capjob" ? capSay(t) : say;
+    line.textContent = text;
+    line.style.display = text ? "" : "none";
+  }
+  if (!$("jobPillMenu").hidden) jobPillMenu(true);         // open: its rows follow what changed
+}
+
+function jobPillMenu(open) {
+  const menu = $("jobPillMenu"), shade = $("jobPillShade");
+  if (!menu) return;
+  menu.hidden = shade.hidden = !open;
+  if (!open) return;
+  const c = S.ctx || {kind: "draft"}, live = jobAlive() && S.run && S.run.lora;
+  const items = (S.run && S.run.web_queue && S.run.web_queue.items) || [];
+  const row = (label, name, on, go, strong) => el("button", {class: "job-pill-row" + (on ? " on" : "") + (strong ? " strong" : ""),
+    type: "button", onclick: on ? () => jobPillMenu(false) : go},
+    el("span", {class: "job-pill-row-k", text: label}), el("span", {class: "job-pill-row-v", text: name || ""}));
+  const rows = [], same = ctxSetupIsRun();
+  if (c.ended && live) rows.push(row("Switch this tab to", S.run.lora, false, () => ctxSwitch({kind: "run"}), true));
+  if (c.ended) rows.push(row("Finished", c.lora, true));
+  // the run training now: your own setup when that is what is training (it stays changeable for the next run)
+  else if (live) rows.push(row(paused() ? "Paused" : "Training now", S.run.lora, c.kind === "run" || (c.kind === "draft" && same),
+    () => ctxSwitch(same ? {kind: "draft"} : {kind: "run"})));
+  // a caption job opens on the Captions tab, where its settings are
+  items.forEach((it, i) => rows.push(row(`Queued ${i + 1}`, it.lora, ["queue", "capjob"].includes(c.kind) && c.id === it.id,
+    it.kind === "captions" ? () => ctxSwitch({kind: "capjob", id: it.id}).then(() => showTab("captions"))
+      : () => ctxSwitch({kind: "queue", id: it.id}))));
+  // a run is training: another like it, without going back to Start for the folder
+  if (live && activeTab() === "training") rows.push(row("Set up a new run with these settings", "", false, ctxNewLike));
+  // Back to the normal view: out of the job, to a clean start (the Start tab, no training folder, the model's
+  // defaults, no name). There unless the form is that clean start already
+  const clean = c.kind === "draft" && !S.imageFolder && !String((S.values || {}).LORA_NAME || "").trim();
+  if (!clean) rows.push(row("Back to the normal view", "", false, ctxNormal));
+  menu.replaceChildren(...rows);
+  menu.classList.remove("up", "left");
+  if (window.innerWidth > 900) {                // the pill may have been dragged near an edge
+    const b = $("jobPill").getBoundingClientRect();
+    menu.classList.toggle("up", b.bottom + menu.offsetHeight + 12 > window.innerHeight && b.top > menu.offsetHeight + 12);
+    menu.classList.toggle("left", b.right - menu.offsetWidth < 8);
+  }
+}
+
+// At start-up, after Fizgig was closed (or stopped) while a run trained: carry that run on from its last save, start
+// the next queued run, or clear the queue and start fresh. Asked once a page load; ✕ decides later (the queue stays
+// held, as it always is after a restart)
+function startupOffer() {
+  const o = S.run && S.run.startup;
+  if (!o) { if (S.startupSeen) $("startupModal").classList.remove("active"); return; }
+  if (S.startupSeen === o.id) return;
+  S.startupSeen = o.id;
+  const name = o.lora || "A run", n = o.queued;
+  $("startupTitle").textContent = `${name} was cut off`;
+  $("startupText").textContent = `${name} was training when Fizgig closed. ` +
+    (o.can_continue ? `It is saved at ${o.unit} ${o.done}` + (o.of ? ` of ${o.of}` : "") + `: carrying on starts from there, and anything it trained after that save is gone. `
+      : "It had not saved anything yet, so it can't be carried on. ") +
+    (n ? `${n} run${n === 1 ? " is" : "s are"} waiting in the queue.` : "");
+  const pick = (cls, title, text, choice) => el("button", {class: "startup-choice" + cls, type: "button",
+    onclick: () => startupChoose(choice)}, el("b", {text: title}), el("span", {text}));
+  const rows = [];
+  if (o.can_continue) rows.push(pick(" main", `Carry on with ${name}`,
+    `From ${o.unit} ${o.done}, with its own settings.` + (n ? " The queue follows after it." : ""), "continue"));
+  if (n) rows.push(pick(o.can_continue ? "" : " main", "Start the next in the queue",
+    `${name} stays on Runs & outputs, where Continue still carries it on later.`, "queue"));
+  rows.push(pick("", n ? "Clear the queue and start fresh" : "Start fresh",
+    (n ? `The ${n} queued run${n === 1 ? " is" : "s are"} removed. ` : "") +
+    `${name} and what it saved stay on Runs & outputs.`, "fresh"));
+  $("startupChoices").replaceChildren(...rows);
+  $("startupNote").textContent = "Nothing starts until you choose.";
+  $("startupModal").classList.add("active");
+}
+async function startupChoose(choice) {
+  for (const b of $("startupChoices").querySelectorAll("button")) b.disabled = true;
+  try {
+    const r = await api("/api/startup", {choice});
+    $("startupModal").classList.remove("active");
+    // whichever was chosen, the form is left as a clean start (no training folder, the model's defaults, no name):
+    // what it held came from the session before, and is neither the run now going nor anything queued
+    if (choice === "fresh") await ctxNormal();
+    else { await ctxNormal(true); showTab("training"); }
+    if (r && r.form && choice === "continue") $("runStatus").textContent = "Carrying on from its last save.";
+    pollRun();
+  } catch (e) {
+    $("startupNote").textContent = e.message;
+    for (const b of $("startupChoices").querySelectorAll("button")) b.disabled = false;
+  }
+}
+
+// Back to the normal view (the pill's list): out of the job on show, to a clean start - the Start tab with no training folder picked,
+// and the Training tab at the model's own defaults (its first preset, as a first visit) with no LoRA name. Nothing of
+// the job is left in the form. The Samples tab's prompts and preview settings are yours, not the job's: they stay
+async function ctxNormal(stay) {            // stay: the tab you are on is kept (else the Start tab opens)
+  jobPillMenu(false);
+  if (ctxKind() !== "draft") await ctxSwitch({kind: "draft"});
+  try {
+    const keep = {};
+    for (const sec of S.fam.form.sections.filter((x) => x.tab !== "training"))
+      for (const r of sec.rows) for (const k of [r.key, ...(r.parts || []).map((p) => p.key)])
+        if (k && S.values[k] !== undefined) keep[k] = S.values[k];
+    let v = {...defaults()};
+    const first = S.fam.form.presets[0];
+    if (first) {
+      v = (await api("/api/preset", {family: S.family, name: first.name, values: v})).values;
+      v.__preset = first.name;
+    }
+    S.values = {...v, ...keep, LORA_NAME: "", RESUME_TRAINING: "", __SAMPLE_LIVE: true};
+    S.all[S.family] = S.values;
+    renderAll();
+    await refreshState();
+    saveState();
+  } catch (e) { $("runStatus").textContent = e.message; }
+  if ($("imageFolder").value || S.imageFolder) {
+    $("imageFolder").value = "";
+    $("imageFolder").dispatchEvent(new Event("change"));
+  }
+  S.viewJob = null;
+  if (stay !== true) showTab("start");
+  jobPillShow();
+}
+
+// a name for another run of the same thing: name_2, then _3..., past the run training and the queued ones
+function nextRunName(name) {
+  const taken = new Set([training() ? S.run.lora : "", ...(((S.run || {}).web_queue || {}).items || []).map((i) => i.lora)]);
+  let n = String(name || "").trim() || "my_lora";
+  do {
+    const m = n.match(/^(.*)_(\d+)$/);
+    n = m ? `${m[1]}_${Number(m[2]) + 1}` : `${n}_2`;
+  } while (taken.has(n));
+  return n;
+}
+// the form's run gets the next name (and never carries on from a saved state): a new run, not that one again. The
+// server picks it: past the names in use here and whatever is in the output folder already
+async function renameForNew(from) {
+  const base = from || S.values.LORA_NAME;
+  let name;
+  try {
+    name = (await api("/api/runs/next_name?name=" + encodeURIComponent(base || "") +
+      "&dir=" + encodeURIComponent(S.values.LORA_OUTPUT_DIR || ""))).name;
+  } catch (e) { name = ""; }
+  S.values.LORA_NAME = name || nextRunName(base);
+  S.values.RESUME_TRAINING = "";
+  syncInputs(["LORA_NAME", "RESUME_TRAINING"]);
+  refreshStateSoon(); saveState();
+  return S.values.LORA_NAME;
+}
+
+// Set up a new run with these settings: the job on show (the run training, or the queued run you are looking at)
+// becomes your own setup under the next name, on the Training tab; nothing starts until Start or Add to queue
+async function ctxNewLike() {
+  jobPillMenu(false);
+  const c = S.ctx || {kind: "draft"};
+  const src = c.kind === "queue" ? {family: S.family, values: {...S.values}, image_folder: S.imageFolder}
+    : {family: S.run.family, values: {...(S.run.values || {})}, image_folder: S.run.image_folder};
+  for (const k of ["__continue", "__more"]) delete src.values[k];
+  const was = src.values.LORA_NAME || S.run.lora || "";
+  try {
+    await loadIntoForm(src);                       // (a job on show gives way to your own setup first)
+    const name = await renameForNew(was);
+    S.viewJob = null;
+    jobPillShow();
+    // to the top of the Training tab: the new run's settings start there, and the press came from the run card at
+    // the bottom
+    if (S.tabScroll) delete S.tabScroll["tab-training"];
+    const pane = document.querySelector(".notebook-pane");
+    if (pane) pane.scrollTop = 0;
+    window.scrollTo(0, 0);
+    $("runStatus").textContent = `A new run set up from ${was}, named ${name}: change what you like, then Start or Add to queue.`;
+  } catch (e) { $("runStatus").textContent = e.message; }
+}
+
+// the job the gallery follows inside your own setup: one loaded into the form with Start again shows its own previews
+// and scores in the Samples gallery; null = the run training now (or the last one)
+function viewJob(job) {
+  S.viewJob = job && job.lora ? job : null;
+  S.galleryRun = ""; S.gal = null;
+  jobPillShow();
+  loadGallery();
 }
 
 // ---- likeness to the subject (fizgig/web/gallery_likeness.py; the desktop gallery's likeness.json) ------------
@@ -2507,9 +3146,11 @@ const ADA_PEAK = "Peak AdaFace is about 70%: that's what two photos of the same 
 function adaPeak(label) { return label && String(label).startsWith("AdaFace") ? ADA_PEAK : ""; }
 
 // the gallery's Style score (web/gallery_style.py): each preview against the training pictures' look as a whole
-async function styleShow(dir, items) {
+async function styleShow(dir, items, run) {
+  S.styRun = run;
   let d;
-  try { d = await api(`/api/style?dir=${encodeURIComponent(dir)}&dataset=${encodeURIComponent(S.imageFolder || "")}`); }
+  try { d = await api(`/api/style?dir=${encodeURIComponent(dir)}&run=${encodeURIComponent(run || "")}` +
+                      `&dataset=${encodeURIComponent(S.galDataset || "")}`); }
   catch (e) { return; }
   S.sty = {dir, on: d.on};
   $("styBtn").classList.toggle("active", d.on);
@@ -2527,11 +3168,11 @@ async function styleShow(dir, items) {
 
 async function likenessShow(dir, items, run, view) {
   S.lik.dir = dir;
-  S.lik.run = run || "";                              // the scorer scores only this run's previews
+  S.lik.run = run || "";                              // the run whose scores these are
   const ask = S.lik.ask = (S.lik.ask || 0) + 1;     // an older refresh's answer arriving late changes nothing
   let d;
-  try { d = await api(`/api/likeness?dir=${encodeURIComponent(dir)}&dataset=${encodeURIComponent(S.imageFolder || "")}` +
-                      `&run=${encodeURIComponent(run || "")}`); }
+  try { d = await api(`/api/likeness?dir=${encodeURIComponent(dir)}&run=${encodeURIComponent(run || "")}` +
+                      `&dataset=${encodeURIComponent(S.galDataset || "")}`); }
   catch (e) { return; }
   if (ask !== S.lik.ask) return;
   S.lik.data = d;
@@ -2628,7 +3269,7 @@ async function likenessShow(dir, items, run, view) {
 }
 async function likenessPicker() {
   S.lik.mode = "gallery";
-  await likGridShow(S.imageFolder || "", (S.lik.data && S.lik.data.baselines) || []);
+  await likGridShow(S.galDataset || "", (S.lik.data && S.lik.data.baselines) || []);   // the shown run's own photos
 }
 // the 3-photo picker, for the Samples gallery (exactly 3, from the training images) or LoRA Royale (1-3, any folder)
 async function likGridShow(folder, picked) {
@@ -2636,7 +3277,8 @@ async function likGridShow(folder, picked) {
   S.lik.folder = folder; S.lik.paths = {};
   $("likTitle").textContent = `Likeness: pick ${royale ? "up to " : ""}3 photos of your subject`;
   $("likFrom").textContent = royale ? "this folder" : "the training images";
-  $("likFolder").textContent = folder || "no training image folder set on the Start tab";
+  $("likFolder").textContent = folder || (royale ? "no folder picked" :
+    "this run's training folder isn't on record (set the training folder on the Start tab)");
   $("likFolderPick").style.display = royale ? "" : "none";
   $("likClear").style.display = royale ? "none" : "";
   $("likStart").textContent = royale ? "Use these" : "Start scoring";
@@ -2673,7 +3315,7 @@ function likenessMarks() {
 async function likenessSet(names) {
   $("likPickStatus").textContent = "Starting…";
   try {
-    await api("/api/likeness", {dir: S.lik.dir, dataset: S.imageFolder || "", baselines: names, run: S.lik.run || ""});
+    await api("/api/likeness", {dir: S.lik.dir, run: S.lik.run || "", dataset: S.galDataset || "", baselines: names});
     $("likModal").classList.remove("active");
     loadGallery();
   } catch (e) { $("likPickStatus").textContent = e.message; }
@@ -2738,18 +3380,22 @@ function rvDraw(g, im, fr, W, H) {
   const sc = Math.min(W / im.naturalWidth, H / im.naturalHeight), dw = im.naturalWidth * sc, dh = im.naturalHeight * sc;
   g.fillStyle = "#fff"; g.fillRect((W - dw) / 2, (H - dh) / 2, dw, dh);    // a transparent sample on white
   g.drawImage(im, (W - dw) / 2, (H - dh) / 2, dw, dh);
+  let tickerEnd = 0;                             // where the epoch ticker's box ends, across the bottom
   if ($("rvTicker").checked) {
     const label = "Epoch " + fr.epoch;
     g.font = "bold 26px sans-serif";
     const tw = g.measureText(label).width;
     g.fillStyle = "rgba(0,0,0,0.65)"; g.fillRect(16, H - 56, tw + 24, 40);
     g.fillStyle = "#fff"; g.fillText(label, 28, H - 28);
+    tickerEnd = 16 + tw + 24;
   }
-  if ($("rvTag").checked) {                      // scaled with the frame, so it reads at full size too
-    const fs = Math.max(28, Math.round(H * 0.055));
+  if ($("rvTag").checked) {                      // scaled with the frame (its shorter side), so it reads at full size too
+    const fs = Math.max(28, Math.round(Math.min(W, H) * 0.055));
     g.font = `bold ${fs}px sans-serif`;
-    const tw = g.measureText("Fizgig").width;
-    g.fillStyle = "rgba(255,255,255,0.7)"; g.fillText("Fizgig", W - tw - 20, H - 20);
+    const tw = g.measureText("Fizgig").width, x = W - tw - 20;
+    // no room beside the ticker (a portrait or small frame, #374): the tag goes to the top-right corner instead
+    const y = tickerEnd && x < tickerEnd + 16 ? 20 + fs : H - 20;
+    g.fillStyle = "rgba(255,255,255,0.7)"; g.fillText("Fizgig", x, y);
   }
 }
 const rvLoad = (fr) => new Promise((res) => { const im = new Image(); im.onload = () => res({fr, im}); im.onerror = () => res(null); im.src = rvSrc(fr.path); });
@@ -2796,26 +3442,32 @@ async function rvFrame() {
   cv.toBlob((b) => rvDownload(b, `${S.gal.run || "run"}_epoch${fr.epoch}.png`), "image/png");
 }
 
+// a checkpoint's name, starred when its epoch's preview is (web/stars.starred_checkpoints)
+const ckptName = (it) => el("span", {class: "checkpoint-name" + (it.starred ? " starred" : ""), text: it.name,
+  title: it.starred ? "You starred this epoch's preview" : ""}, it.starred ? el("span", {class: "ckpt-star", text: " ★",
+  "aria-label": "starred"}) : null);
 async function loadCheckpoints() {
   const out = S.run.output_dir || S.values.LORA_OUTPUT_DIR;
   const host = $("checkpoints");
   if (!out) { host.innerHTML = ""; return; }
-  const r = await api("/api/checkpoints?dir=" + encodeURIComponent(out)).catch(() => ({items: []}));
+  const run = currentRunName();
+  // only this run's files unless all are asked for: a folder of thousands of LoRAs took minutes to list
+  const r = await api(`/api/checkpoints?dir=${encodeURIComponent(out)}` + (S.ckptAll || !run ? "" :
+    `&run=${encodeURIComponent(run)}`)).catch(() => ({items: []}));
   host.innerHTML = "";
   const size = (b) => b >= 2 ** 30 ? (b / 2 ** 30).toFixed(1) + " GB" : (b / 2 ** 20).toFixed(0) + " MB";
-  const run = currentRunName();
   const mine = r.items.filter((it) => it.run === run);
   const shown = S.ckptAll ? r.items : mine;
   for (const it of shown) {
     const href = `/api/download?path=${encodeURIComponent(it.path)}&t=${encodeURIComponent(TOKEN)}`;
     host.append(el("div", {class: "checkpoint-row"},
-      el("span", {class: "checkpoint-name", text: it.name}),
+      ckptName(it),
       el("span", {class: "field-hint", text: `${it.kind === "finetune" ? "Fine-tune (whole model)" : "LoRA"} · ` +
         `${size(it.size)} · ${new Date(it.time * 1000).toLocaleString()}`}),
       it.kind === "finetune" ? null : studioButton(it.path, S.fam && S.fam.key),
       el("a", {class: "btn btn-sm btn-primary", href, download: it.name, text: "Download"})));
   }
-  const others = r.items.length - mine.length;
+  const others = S.ckptAll ? r.items.length - mine.length : (r.others || 0);   // filtered by run: the server counts the rest
   $("checkpointsInfo").replaceChildren(
     document.createTextNode(S.ckptAll ? `All ${r.items.length} saved in ${out}, newest first. ` :
       mine.length ? `${mine.length} saved by ${run} in ${out}, newest first. ` :
@@ -2838,6 +3490,19 @@ function previewMode(m) {
       "LoRA strength to 0 above (Steps and CFG go back with it); tick Change the previews of the run going now " +
       "for it to apply from this run's next preview."
     : `Previews render on ${m.model || "the model being trained"}: ${how}, no Turbo LoRA.`;
+  // every setting the previews use, a row each (to-do #9, #330): what to set elsewhere (ComfyUI) to match them
+  if (m.settings && m.settings.length) {
+    const rows = el("table", {class: "data-table preview-settings"},
+      ...m.settings.map(([k, v]) => el("tr", {}, el("td", {text: k}), el("td", {text: v}))));
+    const copy = el("button", {class: "btn btn-sm", text: "Copy", title: "Copy these settings as text",
+      onclick: () => navigator.clipboard.writeText(m.settings.map(([k, v]) => `${k}: ${v}`).join("\n"))
+        .then(() => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy"; }, 1500); })});
+    const det = el("details", {class: "preview-settings-box"},
+      el("summary", {text: "Every setting these previews use"}), rows, copy);
+    det.open = !!S._previewSettingsOpen;
+    det.addEventListener("toggle", () => { S._previewSettingsOpen = det.open; });
+    box.append(det);
+  }
   box.style.display = "";
 }
 
@@ -2984,7 +3649,8 @@ async function loadRuns() {
       onclick: async () => {
         try {
           await loadIntoForm(await api("/api/runs/settings", {id: run.id}));
-          $("runStatus").textContent = `Loaded the settings of ${run.lora || "that run"}: check them, then Start.`;
+          const name = await renameForNew(run.lora);  // a new run, under the next free name (name_2), not over that one
+          $("runStatus").textContent = `Loaded the settings of ${run.lora || "that run"}, named ${name}: check them, then Start.`;
         } catch (e) { alertRow.textContent = e.message; }
       }});
     // Continue: on from the run's newest save, with its own settings (only when that save is still there); a run that
@@ -3002,8 +3668,9 @@ async function loadRuns() {
         if (x.problems) { alertRow.textContent = x.problems.join(" "); return; }
         contBox.style.display = "none";
         if (x.form) await loadIntoForm(x.form);   // the tab shows the run going on, not the settings before it
-        alertRow.textContent = x.queued ? "A run is training now: this one is on the queue, and continues when its " +
-          "turn comes." : `Continuing ${run.lora || "the run"}: it's on the Training tab.`;
+        alertRow.textContent = x.queued ? (x.note ? x.note + " It continues then, by itself." :
+          "A run is training now: this one is on the queue, and continues when its turn comes.") :
+          `Continuing ${run.lora || "the run"}: it's on the Training tab.`;
         pollRun();
         if (!x.queued) {                    // to the run card itself, as the sidebar's run opens it
           showTab("training");
@@ -3014,7 +3681,9 @@ async function loadRuns() {
     const contAsk = (why) => {
       const box = el("input", {type: "number", min: String(cp.done + 1), step: "1", class: "w-num",
         value: String(cp.done + (cp.unit === "epoch" ? Math.max(1, Math.round(cp.done / 2)) : 1))});
-      contBox.replaceChildren(el("span", {class: "field-hint", text: why + " Train to:"}), box,
+      contBox.replaceChildren(el("span", {class: "field-hint", text: why + ` It carries on from ${cp.unit} ${cp.done} ` +
+        `in this same run, nothing restarts, and the ${cp.unit}s and checkpoints it has already saved stay as ` +
+        "they are. Train to:"}), box,
         el("span", {class: "field-hint", text: cp.unit + "s"}),
         el("button", {class: "btn btn-sm btn-primary", text: "Continue", onclick: () => {
           const n = parseInt(box.value, 10);
@@ -3044,8 +3713,34 @@ async function loadRuns() {
       delBox.style.display = "";
       delBox.textContent = "Checking…";
       try {
-        const w = await api("/api/runs/delete", {id: run.id});
+        const [w, k, ka] = await Promise.all([api("/api/runs/delete", {id: run.id}),
+          api("/api/runs/delete", {id: run.id, keep: true}).catch(() => null),
+          api("/api/runs/delete", {id: run.id, keep: "all"}).catch(() => null)]);
         const gb = (b) => b >= 2 ** 30 ? (b / 2 ** 30).toFixed(1) + " GB" : (b / 2 ** 20).toFixed(0) + " MB";
+        // the middle button: Delete, keep the newest 5 epochs - Delete, except the newest 5 epochs (all of them when
+        // fewer are left) stay on disk: the run goes off the list, its kept LoRA files and their previews don't
+        const n = (k && k.keep) || 5;
+        const plural = (x, w) => `${x} ${w}${x > 1 ? "s" : ""}`;
+        const goes = !k ? [] : [k.checkpoints && plural(k.checkpoints, "older checkpoint"),
+          k.states && plural(k.states, "saved state"), k.previews && plural(k.previews, "older preview")].filter(Boolean);
+        const keepBtn = el("button", {class: "btn btn-sm", text: `Delete, keep the newest ${n} epochs`, disabled: !k,
+          title: !k ? "" : "Deletes the run from this list" + (goes.length ? `, and ${goes.join(", ")} ` +
+            `(${gb(k.bytes)})` : "") + ". Keeps on disk " + (k.kept ? `its newest ${plural(k.kept, "epoch")}` +
+            (k.epochs < n ? " (all it has)" : "") + "' LoRA files, " : "") + "the finished LoRA, any Save now " +
+            "checkpoints and their previews. Your training folder isn't touched.",
+          onclick: async () => {
+            try { await api("/api/runs/delete", {id: run.id, keep: true, confirm: true}); loadRuns(); loadOutputs(); }
+            catch (e) { delBox.replaceChildren(el("div", {class: "problems", text: e.message})); }
+          }});
+        // Delete, keep all epochs: the run goes off the list, every epoch's LoRA file (and its previews) stays
+        const allBtn = el("button", {class: "btn btn-sm", text: "Delete, keep all epochs", disabled: !ka,
+          title: !ka ? "" : "Deletes the run from this list" + (ka.states ? `, and ${plural(ka.states, "saved state")} ` +
+            `(${gb(ka.bytes)})` : "") + ". Keeps on disk every epoch's LoRA file" + (ka.epochs ? ` (${ka.epochs})` : "") +
+            ", the finished LoRA, any Save now checkpoints and the previews. Your training folder isn't touched.",
+          onclick: async () => {
+            try { await api("/api/runs/delete", {id: run.id, keep: "all", confirm: true}); loadRuns(); loadOutputs(); }
+            catch (e) { delBox.replaceChildren(el("div", {class: "problems", text: e.message})); }
+          }});
         const parts = [w.checkpoints && `${w.checkpoints} checkpoint${w.checkpoints > 1 ? "s" : ""}`,
           w.states && `${w.states} saved state${w.states > 1 ? "s" : ""} (for resuming)`,
           w.previews && `${w.previews} preview${w.previews > 1 ? "s" : ""}`].filter(Boolean);
@@ -3059,6 +3754,7 @@ async function loadRuns() {
               try { await api("/api/runs/delete", {id: run.id, confirm: true}); loadRuns(); loadOutputs(); }
               catch (e) { delBox.replaceChildren(el("div", {class: "problems", text: e.message})); }
             }}),
+            keepBtn, allBtn,
             el("button", {class: "btn btn-sm", text: "Cancel", onclick: () => { delBox.style.display = "none"; }})));
       } catch (e) { delBox.replaceChildren(el("div", {class: "problems", text: e.message})); }
     }});
@@ -3126,6 +3822,75 @@ async function loadRuns() {
   }
   if (!r.runs.length) host.append(el("div", {class: "field-hint", text: "No runs yet. Every run you start is listed here " +
     "with its results."}));
+}
+
+// ---- Purge older than X days: the run history in bulk. The preview reads the history list alone - no folder is
+// opened and nothing is sized - so a very long history previews at once, and the purge then applies Delete run's own
+// behaviour to every match, with or without the files each run saved. A run still training has no end date at all,
+// so it is never past the cut-off; a paused one counts only when Include Paused is ticked.
+const purgeDays = () => { const n = parseInt($("purgeDays").value, 10); return n >= 1 && n <= 365 ? n : 14; };
+const purgeState = () => ({days: purgeDays(), data: $("purgeData").checked, paused: $("purgePaused").checked});
+const purgeWord = (n) => `${n} run${n === 1 ? "" : "s"}`;
+const purgeLabel = () => { $("purgeBtn").textContent = "Purge…"; };    // the preview comes first, then two asks
+let purgeIds = [];                                             // the runs the preview showed: the purge takes only these
+const purgeHide = () => { const s = $("purgeSay"); s.style.display = "none"; s.innerHTML = ""; };
+
+// what it found, what it will do, the two buttons, and only then the runs themselves: the choice is at the top where
+// it is read, not at the bottom of a list of hundreds
+async function purgePreview() {
+  const st = purgeState(), say = $("purgeSay");
+  say.style.display = "";
+  say.textContent = "Checking…";
+  let p;
+  try { p = await api("/api/runs/purge", {...st, confirm: false}); }
+  catch (e) { say.replaceChildren(el("div", {class: "problems", text: e.message})); return; }
+  purgeIds = p.runs.map(r => r.id);
+  const unit = p.days === 1 ? "day" : "days";
+  const scope = st.data
+    ? "A purge deletes each run's LoRA files - the finished LoRA too, and every epoch's - its saved states and its " +
+      "previews, and takes it off this list. They can't be got back. Your training pictures are never touched."
+    : "A purge takes these runs off this list only; their LoRAs and everything else they saved stay where they are.";
+  const kids = [el("div", {class: "field-hint", text: p.count
+    ? `${purgeWord(p.count)} ended more than ${p.days} ${unit} ago.`
+    : `Nothing ended more than ${p.days} ${unit} ago.`})];
+  if (p.held) kids.push(el("div", {class: "field-hint", text: `${purgeWord(p.held)} paused ${p.held === 1 ? "run" : "runs"} ` +
+    "past the cut-off aren't counted: tick Include Paused to add them."}));
+  kids.push(el("div", {class: "field-hint", text: scope}));
+  kids.push(el("div", {class: "field-row"},
+    el("button", {class: "btn btn-sm btn-danger", text: `Purge ${purgeWord(p.count)}`,
+      ...(p.count ? {} : {disabled: true}), onclick: () => purgeAsk(st, p)}),
+    el("button", {class: "btn btn-sm", text: "Cancel", onclick: purgeHide})));
+  for (const r of p.runs) kids.push(el("div", {class: "field-hint", text: `${r.name} · ` +
+    `${new Date(r.date * 1000).toLocaleString()}` +
+    (r.epoch ? ` · epoch ${r.epoch}${r.total_epochs ? "/" + r.total_epochs : ""}` : "")}));
+  say.replaceChildren(...kids);
+}
+
+// the second confirmation: one plain sentence saying exactly what goes and which runs it covers, answered yes or no
+function purgeAsk(st, p) {
+  const doWhat = st.data
+    ? `delete ${purgeWord(p.count)} and everything they saved, their finished LoRAs included`
+    : `take ${purgeWord(p.count)} off this list, leaving their LoRAs and everything else they saved where they are`;
+  const which = st.paused ? "including paused runs" : "leaving paused runs out";
+  $("purgeSay").replaceChildren(
+    el("div", {class: "field-hint", text: `Are you really sure you want to ${doWhat}, ${which}?`}),
+    el("div", {class: "field-row"},
+      el("button", {class: "btn btn-sm btn-danger", text: `Yes, purge ${purgeWord(p.count)}`, onclick: purgeGo}),
+      el("button", {class: "btn btn-sm", text: "No, go back", onclick: () => purgePreview()})));
+}
+
+async function purgeGo() {
+  const say = $("purgeSay");
+  say.textContent = "Purging…";
+  try {
+    const d = await api("/api/runs/purge", {...purgeState(), confirm: true, ids: purgeIds});
+    say.replaceChildren(el("div", {class: "field-hint", text: `${purgeWord(d.purged)} purged.` +
+      (d.shared ? ` ${purgeWord(d.shared)} shared a name and folder with a run still on the list, so ` +
+        `${d.shared === 1 ? "its" : "their"} files were kept and only the list line went.` : "") +
+      (d.failed.length ? ` ${d.failed.length} couldn't be deleted: ${d.failed.join("; ")}` : "")}));
+    loadRuns();
+    loadOutputs();
+  } catch (e) { say.replaceChildren(el("div", {class: "problems", text: e.message})); }
 }
 
 // ---- per-image loss: each image's residual by epoch (its loss minus the dataset's mean at the same noise level, the
@@ -3653,7 +4418,15 @@ function ryShowTool(key) {
 
 function rySource() { return (document.querySelector('input[name="rySource"]:checked') || {}).value || "folder"; }
 function rySourceChanged() {
-  $("tab-royale").classList.toggle("single", rySource() === "single"); ryRemember();
+  const single = rySource() === "single";
+  $("tab-royale").classList.toggle("single", single); ryRemember();
+  // Epochs stays in the row so it can be found: greyed with a Single LoRA, saying what it needs (a class, not
+  // disabled - a disabled button shows no hover text)
+  const ep = document.querySelector('#ryTabs .ry-tab[data-ry="epochs"]');
+  ep.classList.toggle("ry-tab-off", single);
+  ep.setAttribute("aria-disabled", single ? "true" : "false");
+  ep.title = single ? "Epochs compares a training run's epochs: choose Training folder (compare epochs) as the " +
+    "Source above." : "Every epoch of the run on one seed, crossfaded";
   ryShowTool(S.ry.tool || rySaved().tool || "epochs");
 }
 
@@ -3794,7 +4567,9 @@ async function ryScSave(sc, fmt) {
 
 async function wireRoyaleTravel() {
   document.querySelectorAll('input[name="rySource"]').forEach((r) => r.addEventListener("change", rySourceChanged));
-  document.querySelectorAll("#ryTabs .ry-tab").forEach((b) => b.addEventListener("click", () => ryShowTool(b.dataset.ry)));
+  document.querySelectorAll("#ryTabs .ry-tab").forEach((b) => b.addEventListener("click", () => {
+    if (!b.classList.contains("ry-tab-off")) ryShowTool(b.dataset.ry);       // greyed Epochs: its hover text says why
+  }));
   const setSingle = (p) => { $("rySingle").value = p; ryRemember(); };
   const up = uploadButton({kind: "path", key: "ROYALE_SINGLE"}, $("rySingle"), setSingle);
   $("rySingleBtns").replaceChildren(el("button", {class: "btn", text: "Choose…", onclick: () => pick($("rySingle").value || loraStart(), false, setSingle)}),
@@ -3877,7 +4652,7 @@ async function royaleRender() {
     const r = await api("/api/royale/render", {family: $("ryFamily").value, folder: $("ryFolder").value.trim(),
       prompt: $("ryPrompt").value.trim(), seed: seedOf("rySeed"), ref: $("ryRef").value.trim(),
       ref_strength: refStrength($("ryRefStr").value), width: Number($("ryW").value), height: Number($("ryH").value),
-      max: $("ryMax").value});
+      max: $("ryMax").value, from: $("ryFrom").value.trim(), to: $("ryTo").value.trim()});
     if (r.family !== $("ryFamily").value) {         // the checkpoints are another model's: follow them (as the desktop)
       await royaleFamily(r.family);
       $("ryStatus").textContent = `Switched to ${$("ryFamily").selectedOptions[0].text} to match the checkpoints.`;
@@ -4105,7 +4880,10 @@ async function profilerPoll() {
   const res = st.result;
   $("pfStatus").textContent = running ? st.text : st.state === "done" ? "Done." : st.state === "stopped" ? "Stopped." :
     st.state === "failed" ? "Error - see below." : "";
-  $("pfLog").textContent = [...st.log.filter((l) => !/^INFO:/.test(l)), ...(res ? ["", ...res.lines] : []), ...(st.state === "failed" ? ["", st.error] : [])].join("\n");
+  const log = $("pfLog");
+  const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
+  log.textContent = [...st.log.filter((l) => !/^INFO:/.test(l)), ...(res ? ["", ...res.lines] : []), ...(st.state === "failed" ? ["", st.error] : [])].join("\n");
+  if (atEnd) log.scrollTop = log.scrollHeight;
   if (res && res.report) {
     $("pfReport").href = `/api/profile/report?path=${encodeURIComponent(res.report)}&t=${encodeURIComponent(TOKEN)}`;
     $("pfReport").style.display = "";
@@ -4681,6 +5459,9 @@ async function runLossTick(training) {
 // a form value as the tab shows it: the row's default while it's never been set
 function valueOrDefault(key) {
   if (S.values[key] !== undefined) return S.values[key];
+  return rowDefault(key);
+}
+function rowDefault(key) {
   for (const s of S.fam.form.sections) for (const r of s.rows) if (r && r.key === key) return r.default;
   return undefined;
 }
@@ -4691,9 +5472,25 @@ function valueOrDefault(key) {
 const sampleLiveSoon = debounce(async () => {
   const v = S.values, note = $("note___SAMPLE_LIVE");
   try {
-    const r = await api("/api/run/sample_override", {on: !!v.__SAMPLE_LIVE, prompts: v.SAMPLE_PROMPT || "",
-      seed: v.SAMPLE_SEED, width: v.SAMPLE_WIDTH, height: v.SAMPLE_HEIGHT, steps: v.SAMPLE_STEPS,
-      cfg: v.SAMPLE_CFG_SCALE, turbo: v.FAMILY_TURBO_ON === false ? "0" : v.FAMILY_TURBO_STRENGTH,
+    if (!ctxIsLiveRun()) return;
+    // form: the Samples values as they now are, kept with the run so every page (and a later look at it) shows them
+    const keep = ["SAMPLE_PROMPT", "SAMPLE_SEED", "SAMPLE_WIDTH", "SAMPLE_HEIGHT", "SAMPLE_STEPS", "SAMPLE_CFG_SCALE",
+      "FAMILY_TURBO_STRENGTH", "FAMILY_TURBO_ON", "FAMILY_TURBO_STEPS", "FAMILY_TURBO_PACE", "SAMPLE_EVERY_N_EPOCHS",
+      "SAMPLE_LATER", "SAMPLE_UNTIL_EPOCH", "SAMPLE_EVERY_AFTER", "FAMILY_PREVIEW_LOOK", "SAMPLE_CHECKPOINT",
+      "__SAMPLE_LIVE"];
+    let steps = v.SAMPLE_STEPS, turbo = v.FAMILY_TURBO_ON === false ? "0" : v.FAMILY_TURBO_STRENGTH;
+    const pace = valueOrDefault("FAMILY_TURBO_PACE");
+    if (pace !== undefined) {
+      // H3's row: Turbo preview steps at Turbo strength (%), as Start launches it; the Steps box is the count without
+      // the Turbo. Sending the Steps box ran the Turbo previews at 20 steps (artefacts) whatever the Turbo box said
+      const p = String(pace).trim() === "" ? Number(rowDefault("FAMILY_TURBO_PACE")) : Number(pace);
+      turbo = String((Number.isFinite(p) ? p : 0) / 100);
+      if (p > 0) steps = String(valueOrDefault("FAMILY_TURBO_STEPS") ?? "").trim() || rowDefault("FAMILY_TURBO_STEPS");
+    }
+    const r = await api("/api/run/sample_override", {form: Object.fromEntries(keep.filter((k) => k in v).map((k) => [k, v[k]])),
+      on: !!v.__SAMPLE_LIVE, prompts: v.SAMPLE_PROMPT || "",
+      seed: v.SAMPLE_SEED, width: v.SAMPLE_WIDTH, height: v.SAMPLE_HEIGHT, steps,
+      cfg: v.SAMPLE_CFG_SCALE, turbo,
       every: v.SAMPLE_EVERY_N_EPOCHS,
       until: v.SAMPLE_LATER ? v.SAMPLE_UNTIL_EPOCH : 0, after: v.SAMPLE_LATER ? v.SAMPLE_EVERY_AFTER : 0,
       look: !!v.FAMILY_PREVIEW_LOOK, checkpoint: !!valueOrDefault("SAMPLE_CHECKPOINT")});
@@ -4715,6 +5512,7 @@ function liveNote(live) {
 
 // a run's model, training folder and settings into the form (Start again, a queued run's Edit)
 async function loadIntoForm(s) {
+  if (ctxKind() !== "draft") await ctxSwitch({kind: "draft"});
   if (s.family !== S.family) await chooseFamily(s.family);
   const kept = Object.fromEntries(Object.entries(s.values || {}).filter(([, v]) => v != null));
   S.values = {...S.values, ...kept};
@@ -4730,6 +5528,8 @@ async function loadIntoForm(s) {
   renderSections("training", $("trainingForm"));
   await refreshState();
   saveState();
+  // the Samples gallery follows this job (its previews and likeness scores) until Back or a run starts
+  viewJob({lora: S.values.LORA_NAME || "", output_dir: S.values.LORA_OUTPUT_DIR || S.outputDefault || ""});
   showTab("training");
 }
 
@@ -4737,7 +5537,10 @@ async function loadIntoForm(s) {
 // editing a queued run: a bar at the bottom of the window, on every tab, with Save to queue and Cancel edit, until
 // one of them (or a Start) ends it; the Training tab's Add to queue steps aside meanwhile
 function queueEditing(item) {
+  if (!item && S.editQueue && S.viewJob) S.viewJob = null;   // the edit ended: the gallery goes back to the run now
   S.editQueue = item;
+  if (!item && ctxKind() === "queue" && !S.ctxBusy) ctxSwitch({kind: "draft"});   // Cancel edit, Save to queue
+  jobPillShow();
   $("btnQueue").textContent = item ? `Save to queue (run ${item.n})` : "Add to queue";
   $("btnQueue").style.display = item ? "none" : "";
   $("queueEditBar").style.display = item ? "" : "none";
@@ -4753,13 +5556,14 @@ async function runFiles(run) {
   const [g, c] = await Promise.all([
     api(`/api/samples?dir=${encodeURIComponent(run.output_dir + sep + "sample")}&run=${encodeURIComponent(run.lora)}`)
       .catch(() => ({items: [], prompts: []})),
-    api("/api/checkpoints?dir=" + encodeURIComponent(run.output_dir)).catch(() => ({items: []}))]);
+    api(`/api/checkpoints?dir=${encodeURIComponent(run.output_dir)}&run=${encodeURIComponent(run.lora || "")}`)
+      .catch(() => ({items: []}))]);
   const shots = g.items.slice(0, 12);
   if (shots.length) out.push(el("div", {class: "gallery run-gallery"}, shots.map((it) => previewFigure(withLora(it, g.loras, run.family), g.prompts, null, g.epoch_prompts))));
   const size = (b) => b >= 2 ** 30 ? (b / 2 ** 30).toFixed(1) + " GB" : (b / 2 ** 20).toFixed(0) + " MB";
   const ckpts = c.items.filter((it) => it.run === run.lora);
   if (ckpts.length) out.push(el("div", {class: "checkpoint-list"}, ckpts.map((it) => el("div", {class: "checkpoint-row"},
-    el("span", {class: "checkpoint-name", text: it.name}),
+    ckptName(it),
     el("span", {class: "field-hint", text: `${it.kind === "finetune" ? "Fine-tune" : "LoRA"} · ${size(it.size)}`}),
     it.kind === "finetune" ? null : studioButton(it.path, run.family),
     el("a", {class: "btn btn-sm btn-primary", download: it.name, text: "Download",
@@ -4866,6 +5670,7 @@ const thumbOf = (p) => `/api/thumb?path=${encodeURIComponent(p)}&t=${encodeURICo
 const prepSettings = () => ({
   mode: (document.querySelector('input[name="prepMode"]:checked') || {}).value || "Auto Prep (Face Crops)",
   mp: $("prepMp").value || "1.0", face: $("prepFace").value || "Largest Face", padding: $("prepPadding").value || "20",
+  min_face: $("prepMinFace").value === "" ? "400" : $("prepMinFace").value,
   replace: (document.querySelector('input[name="prepReplace"]:checked') || {}).value === "1",
   crops_only: $("prepCropsOnly").checked});
 const savePrepSoon = debounce(() => { S.prepSaved = prepSettings(); api("/api/state", {prep: S.prepSaved}).catch(() => {}); }, 600);
@@ -4879,6 +5684,7 @@ async function loadPrep() {
     $("prepMp").value = saved.mp || "1.0";
     $("prepFace").value = saved.face || "Largest Face";
     if (saved.padding) $("prepPadding").value = saved.padding;
+    if (saved.min_face !== undefined) $("prepMinFace").value = saved.min_face;
     const mode = saved.mode || "Auto Prep (Face Crops)";
     document.querySelectorAll('input[name="prepMode"]').forEach((r) => { r.checked = r.value === mode; });
     document.querySelectorAll('input[name="prepReplace"]').forEach((r) => { r.checked = r.value === (saved.replace ? "1" : "0"); });
@@ -5215,6 +6021,58 @@ async function meSave() {
     return true;
   } catch (e) { $("meState").textContent = e.message; return false; }
 }
+
+// ---- the mask editor's kept settings: three numbered slots for the brush's own values, kept in this browser ----
+// A slot holds the tool and its Size, Softness and Strength together, so taking one back puts the editor in
+// exactly the mode you kept it in: slot 1 a wide soft brush, slot 2 a fine eraser, slot 3 SAM click. A number only
+// ever reads a slot; writing one means choosing it in the row that says what each holds first.
+const ME_KEY = "fizgig_maskedit";
+const ME_TOOLS = {brush: "Brush", erase: "Eraser", sam: "SAM click"};
+// The starting configuration, before anything is kept: the three slots are the three modes, each at the values the
+// sliders ship with - read off the markup's own value attributes (defaultValue, not what the slider currently
+// says), so nothing here can drift from the page and nothing is written to this browser until you keep something.
+const ME_MODES = ["brush", "erase", "sam"];
+const meStart = (n) => ({tool: ME_MODES[n - 1], size: Number($("meSize").defaultValue), soft: Number($("meSoft").defaultValue), strength: Number($("meStrength").defaultValue)});
+const meKept = () => { try { return JSON.parse(localStorage.getItem(ME_KEY) || "{}"); } catch (e) { return {}; } };
+// The one place a slot's tool is settled. localStorage is outside this code's control, and a slot whose tool this
+// page doesn't have must still leave the editor painting in some mode rather than in none.
+const meSlot = (n) => {
+  const v = (meKept().slots || {})["slot" + n];
+  return !v ? meStart(n) : (ME_TOOLS[v.tool] ? v : {...v, tool: "brush"});
+};
+const meGrab = () => ({tool: meState().tool, size: Number($("meSize").value), soft: Number($("meSoft").value), strength: Number($("meStrength").value)});
+const meSay = (v) => `${ME_TOOLS[v.tool]}, Size ${v.size}, Softness ${v.soft}, Strength ${v.strength}`;
+const meShort = (v) => `${ME_TOOLS[v.tool]} ${v.size}/${v.soft}/${v.strength}`;
+function meKeepTips() {
+  for (const b of $("meKeeps").querySelectorAll("button"))
+    b.title = `Slot ${b.dataset.keep}: ${meSay(meSlot(b.dataset.keep))} (${b.dataset.keep})`;
+}
+function meKeepFold() { $("meKeepRow").innerHTML = ""; }
+function meRecall(n) {
+  meKeepFold();          // a row left open would list targets against values that no longer match them
+  const v = meSlot(n);
+  meTool(v.tool);        // the mode first: it owns the cursor and its own button's highlight
+  $("meSize").value = v.size; $("meSoft").value = v.soft; $("meStrength").value = v.strength;
+  meDraw();              // the ring drawn under the cursor follows the new size
+  $("meState").textContent = `Slot ${n}: ${meSay(v)}.`;
+}
+function meKeepOpen() {
+  const host = $("meKeepRow");
+  if (host.childNodes.length) { meKeepFold(); return; }
+  const at = meGrab();
+  // Prompt and slots on separate lines: a field-label is fixed at 175 px and will not wrap, so a whole sentence
+  // of a prompt runs out from under the buttons beside it. Two me-bars break where they need to.
+  const picks = [1, 2, 3].map((n) => el("button", {class: "btn btn-sm", text: `Slot ${n} · ${meShort(meSlot(n))}`, onclick: () => {
+    const v = meGrab(), d = meKept();                 // what the sliders say now, not when the row opened
+    d.slots = {...(d.slots || {}), ["slot" + n]: v};
+    try { localStorage.setItem(ME_KEY, JSON.stringify(d)); } catch (e) { /* private window: not kept */ }
+    meKeepFold(); meKeepTips();
+    $("meState").textContent = `Kept as slot ${n}: ${meSay(v)}.`;
+  }}));
+  host.append(el("div", {class: "me-bar"}, el("span", {class: "field-hint", text: `Keep ${meSay(at)} as slot:`})),
+    el("div", {class: "me-bar"}, ...picks, el("button", {class: "btn btn-sm", text: "Cancel", onclick: () => meKeepFold()})));
+}
+
 function meWire() {
   const m = meState(), cv = $("meCanvas");
   let last = null, pan = null, space = false;
@@ -5233,6 +6091,9 @@ function meWire() {
     $("meView").querySelectorAll("button").forEach((x) => x.classList.toggle("active", x === b));
     meDraw();
   }));
+  $("meKeeps").querySelectorAll("button").forEach((b) => b.addEventListener("click", () => meRecall(b.dataset.keep)));
+  $("meKeep").addEventListener("click", meKeepOpen);
+  meKeepTips();                     // the tooltips say what each slot holds, as soon as the page can tell
   $("meShow").addEventListener("input", meDraw);
   $("meFit").addEventListener("click", meFit);
   $("meUndo").addEventListener("click", () => meRestore(m.undo, m.redo));
@@ -5298,6 +6159,7 @@ function meWire() {
     else if (k === "b" || k === "B") meTool("brush");
     else if (k === "e" || k === "E") meTool("erase");
     else if (k === "s" || k === "S") meTool("sam");
+    else if (k === "1" || k === "2" || k === "3") meRecall(k);
     else if (k === "0") meFit();
   });
   document.addEventListener("keyup", (e) => { if (e.key === " ") space = false; });
@@ -5363,7 +6225,7 @@ async function prepSummary() {
   $("prepRunTitle").textContent = crops ? "2 · Run it" : "3 · Run it";
   if (!S.imageFolder) { $("prepSummary").textContent = ""; return; }
   const r = await api(`/api/prep/summary?folder=${encodeURIComponent(S.imageFolder)}&mode=${encodeURIComponent(p.mode)}` +
-    `&mp=${p.mp}&replace=${p.replace ? 1 : 0}&crops_only=${p.crops_only ? 1 : 0}` +
+    `&mp=${p.mp}&replace=${p.replace ? 1 : 0}&crops_only=${p.crops_only ? 1 : 0}&min_face=${encodeURIComponent(p.min_face)}` +
     `&train_mp=${encodeURIComponent(S.values.DATASET_MEGAPIXELS || "")}`).catch(() => null);
   if (!r) return;
   $("prepAudioOnly").style.display = r.audio_only ? "" : "none";
@@ -5656,7 +6518,7 @@ function presetSaveOpen() {
 function wirePrep() {
   document.querySelectorAll('input[name="prepMode"], input[name="prepReplace"]').forEach((r) =>
     r.addEventListener("change", () => { prepSummary(); savePrepSoon(); }));
-  for (const id of ["prepMp", "prepFace", "prepPadding", "prepCropsOnly"]) $(id).addEventListener("change", () => { prepSummary(); savePrepSoon(); });
+  for (const id of ["prepMp", "prepFace", "prepPadding", "prepMinFace", "prepCropsOnly"]) $(id).addEventListener("change", () => { prepSummary(); savePrepSoon(); });
   $("prepRun").addEventListener("click", prepRun);
   $("maskRun").addEventListener("click", maskRun);
   meWire();
@@ -5676,8 +6538,19 @@ S.st = {layout: null, blocks: {}, locks: new Set(), primaryBlocks: new Set(), do
   shown: 0, hist: [], redo: [], loadedKey: "", timer: null, poll: null, ready: false};
 const ST_KEY = "fizgig_studio";
 const stSaved = () => { try { return JSON.parse(localStorage.getItem(ST_KEY) || "{}"); } catch (e) { return {}; } };
+// the folder each picture picker last chose from (the Reference, each First / Last frame or reference slot, the
+// metrics reference): its Choose… opens there again, across restarts, even with the box cleared
+const stDir = (slot) => (stSaved().dirs || {})[slot] || "";
+function stDirKeep(slot, path) {
+  const folder = String(path || "").replace(/[\\/][^\\/]*$/, "");
+  if (!folder) return;
+  try { const d = stSaved(); d.dirs = {...(d.dirs || {}), [slot]: folder}; localStorage.setItem(ST_KEY, JSON.stringify(d)); }
+  catch (e) { /* private window */ }
+}
 const stRemember = debounce(() => {
-  const d = {family: $("stFamily").value, primary: $("stPrimary").value, donor: $("stDonor").value,
+  // on top of what's saved: H3's clip settings and photos (studioH3Remember's video), the folders and the metrics
+  // reference live in the same record, and a rebuild from scratch dropped them on every prompt change
+  const d = {...stSaved(), family: $("stFamily").value, primary: $("stPrimary").value, donor: $("stDonor").value,
     prompt: $("stPrompt").value, seed: $("stSeed").value, res: $("stRes").value,
     w: $("stW").value, h: $("stH").value, turbo: $("stTurbo").checked,
     ref: $("stRef").value, refMp: $("stRefMp").value, refStr: $("stRefStr").value, luckyLo: $("stLuckyLo").value,
@@ -5710,6 +6583,80 @@ async function studioOpen() {
   }
   if (S.st.openWith) await studioTake();
   studioPoll();
+  try {                                               // a paused Studio queue with jobs left: asks, never resumes
+    const q = await api("/api/studio/queue");
+    studioQueueDraw(q);
+    if (q.paused && q.left) {
+      $("stqText").replaceChildren(el("p", {text: `${q.left} job${q.left === 1 ? " is" : "s are"} waiting.` +
+        (q.reason ? ` ${q.reason}` : "")}));
+      $("stqModal").classList.add("active");
+    }
+  } catch (e) { /* an older server */ }
+}
+
+// ---- Studio's own queue (studio_queue.py): Add to queue, the card, pause / resume ----
+async function studioQueueAdd() {
+  const L = S.st.layout;
+  if (!L) return;
+  if (!$("stPrompt").value.trim()) { $("stStatus").textContent = "Enter a prompt first."; return; }
+  const state = studioState();
+  if (state.seed === 0) state.seed = 1 + Math.floor(Math.random() * (2 ** 31 - 2));    // each job its own
+  const extra = {...studioExtra(), ...studioMixExtra()};
+  if (extra.video) {                                  // a job is a new clip: not a Continue of the one on screen,
+    extra.video = {...extra.video, loop_back: null};  // and Upscale only as its Auto tick says, after the job's render
+    if (extra.video.upscale) extra.video.upscale = $("stUpAuto").checked ? {...extra.video.upscale, now: false, preview: 0} : null;
+  }
+  if (L.kind === "stills") extra._setup = studioSetupData();      // the saved picture carries the setup
+  const lora = $("stPrimary").value.trim().split(/[\\/]/).pop().replace(/\.safetensors$/i, "");
+  const model =($("stFamily").selectedOptions[0] || {}).textContent || L.key;
+  const label = `${state.prompt.slice(0, 70)}${state.prompt.length > 70 ? "…" : ""} · seed ${state.seed}`;
+  try {
+    const r = await api("/api/studio/queue/add", {load: studioLoadBody(), render: {state, extra}, label, lora, model});
+    studioQueueDraw(r.queue);
+    $("stStatus").textContent = `Added to the Studio queue (${r.queue.left} waiting).`;
+    studioPoll();
+  } catch (e) { $("stStatus").textContent = e.message; }
+}
+
+function studioQueueDraw(q) {
+  S.stq = q;
+  const card = $("stQueueCard");                      // always there: one slim line, opened from its head
+  if (!q.items.length) {
+    $("stQBadge").textContent = "Empty";
+    card.classList.remove("busy");
+    $("stQPause").textContent = "⏸ Pause"; $("stQPause").disabled = true; $("stQClear").disabled = true;
+    $("stQSay").textContent = "";
+    $("stQList").replaceChildren(el("div", {class: "field-hint", text: "Nothing queued. While a render is going, " +
+      "Add to queue (beside Render) lines the next one up; finished jobs stay listed here with their files."}));
+    return false;
+  }
+  $("stQClear").disabled = !q.items.some((i) => ["done", "failed"].includes(i.status));
+  const done = q.items.filter((i) => i.status === "done").length, bad = q.items.filter((i) => i.status === "failed").length;
+  $("stQBadge").textContent = [q.job ? "Rendering a job" : q.paused && q.left ? "Paused" : q.left ? "Waiting" : "",
+    q.left ? `${q.left} waiting` : "", done ? `${done} saved` : "", bad ? `${bad} failed` : ""].filter(Boolean).join(" · ");
+  card.classList.toggle("busy", !!q.job);
+  $("stQPause").textContent = q.paused ? "▶ Resume" : "⏸ Pause";
+  $("stQPause").disabled = !q.paused && !q.left;
+  $("stQSay").textContent = q.paused ? `Paused. ${q.reason || ""}` : q.waiting || (q.job ? "Rendering…" : q.left ? "" : "Done.");
+  const word = {waiting: "Waiting", loading: "Loading model", swapping: "Loading LoRA", rendering: "Rendering", done: "Saved", failed: "Failed"};
+  const act = (path, body) => async () => {
+    try { studioQueueDraw(await api(path, body)); } catch (e) { $("stQSay").textContent = e.message; }
+  };
+  $("stQList").replaceChildren(...q.items.map((it) => el("div", {class: "stq-row " + it.status},
+    el("span", {class: "stq-state", text: word[it.status] || it.status}),
+    el("span", {class: "stq-label", text: `${it.model ? it.model + " · " : ""}${it.lora ? it.lora + " · " : ""}${it.label}`}),
+    it.status === "waiting" ? el("button", {class: "btn btn-sm", text: "↑", title: "Earlier",
+      onclick: act("/api/studio/queue/move", {id: it.id, delta: -1})}) : null,
+    it.status === "waiting" ? el("button", {class: "btn btn-sm", text: "↓", title: "Later",
+      onclick: act("/api/studio/queue/move", {id: it.id, delta: 1})}) : null,
+    ["loading", "swapping", "rendering"].includes(it.status) ? null : el("button", {class: "btn btn-sm", text: "✕",
+      title: it.status === "waiting" ? "Remove this job" : "Take this line off the list (its saved files stay)",
+      onclick: act("/api/studio/queue/remove", {id: it.id})}),
+    it.paths && it.paths.length ? el("div", {class: "stq-files"}, ...it.paths.flatMap((p, k) => [k ? "  ·  " : null,
+      el("a", {href: `/api/studio/output?path=${encodeURIComponent(p)}&t=${encodeURIComponent(TOKEN)}`, target: "_blank",
+        rel: "noopener", title: p, text: p.split(/[\\/]/).pop()})])) :
+      it.error ? el("div", {class: "stq-files", text: it.error}) : null)));
+  return !!q.job || (!q.paused && q.left > 0);
 }
 
 // a LoRA row's Studio button: the LoRA as the primary, on the model its file is for (from its key names; the run's
@@ -5742,7 +6689,14 @@ async function studioTake() {
 
 async function studioFamily(res, w, h) {
   const key = $("stFamily").value;
+  studioAutosaveShow();                               // Save every render: this model's own tick
   const L = S.st.layout = await api("/api/studio/layout?family=" + encodeURIComponent(key));
+  const frankWith = L.frankenstein || [];             // Frankenstein mode: the models this one's blocks blend with
+  $("stFrankRow").style.display = frankWith.length ? "" : "none";
+  $("stModeFrank").title = `Blend ${frankWith[0] || "another base model"} into this one, block by block: each block ` +
+    "slider is how much of that block comes from it (0 = this model as loaded, 1 = all of it). No LoRA. Baseline is " +
+    "this model on its own; Tweaked is the blend.";
+  if (!frankWith.length) $("stFrank").checked = false;
   const sv = stSaved();
   studioKind(L, sv);
   $("stRes").innerHTML = "";
@@ -5765,15 +6719,21 @@ async function studioFamily(res, w, h) {
   // which model previews: the follows-the-Samples-tab families say so; others pick fast or full
   $("stDitRow").style.display = L.follows_samples || !L.dit_fast ? "none" : "";
   $("stDitFast").textContent = L.dit_fast; $("stDitFull").textContent = L.dit_full;
-  $("stDitNote").textContent = L.follows_samples && L.follow_ck ? L.follow_ck : L.follows_samples ? `Previews ${L.follow_turbo ? "on the " + L.follow_turbo + ", " : ""}` +
+  $("stDitNote").textContent = L.follows_samples && L.follow_ck ? L.follow_ck : L.follows_samples ? `Renders ${L.follow_turbo ? "on the " + L.follow_turbo + ", " : ""}` +
     `${L.follow_steps} steps, CFG ${L.follow_cfg}${L.follow_look ? ", " + L.follow_look : ""} - from this model's Samples tab.` :
     !L.dit_fast ? L.dit_full.replace(", slow", "") : "";
   renderChoiceDraw("stRender", L);
+  studioOptionsDraw(L);
   studioNegRow();
   S.st.blocks = {};
   for (const g of L.groups) for (const b of g.blocks) S.st.blocks[b.id] = {pe: true, ps: 1, de: true, ds: 1};
   S.st.locks = new Set(); S.st.dlocks = new Set(); S.st.frozen = new Set(); S.st.dfrozen = new Set();
   S.st.hist = []; S.st.redo = [];
+  // Frankenstein mode follows the tick, loaded or not: its sliders start at 0 and its presets show at once
+  S.st.frank = studioFrankAsked();
+  S.st.frankName = frankWith[0] || "";
+  if (S.st.frank) for (const b of Object.values(S.st.blocks)) b.ps = 0;
+  studioFrankUi();
   studioLuckyCounts();
   studioMasters();
   studioPresets();
@@ -5819,7 +6779,9 @@ function studioKind(L, sv) {
   const fill = (id, opts, val) => { const s = $(id); s.innerHTML = ""; for (const o of opts) s.append(el("option", {value: o, text: o})); s.value = opts.includes(val) ? val : opts[0]; };
   fill("stH3Model", V.models, h3.model || V.models[0]);
   fill("stH3Base", V.bases, h3.base);
-  fill("stH3Len", V.lengths, h3.len || V.length);
+  fill("stH3Len", V.clip ? [...V.lengths, ST_LEN_OTHER] : V.lengths, h3.len || V.length);
+  $("stH3LenS").value = h3.lenS || "";
+  studioLenOther();
   fill("stH3W", V.dims, h3.w || V.size[0]);
   fill("stH3H", V.dims, h3.h || V.size[1]);
   $("stH3ModelRow").style.display = (V.models || []).length || (V.bases || []).length ? "" : "none";
@@ -5832,7 +6794,7 @@ function studioKind(L, sv) {
       V.speed_strength : 1, full = V.base_steps ? `about ${V.base_steps}` : "many more";
     $("stH3Steps").title = `Sampling steps for the clip. With ${sp} at ${at}, ${fast} steps is the fast loop; with ` +
       `${sp} at 0 (the base model alone) it needs ${full}.`;
-    $("stH3Turbo").title = `Strength of the built-in ${sp} LoRA: ${at} for the fast previews. 0 switches it off - the ` +
+    $("stH3Turbo").title = `Strength of the built-in ${sp} LoRA: ${at} for fast renders. 0 switches it off - the ` +
       `render is the base model plus your LoRAs at the steps set (raise Steps to ${full}). That is also how you edit a ` +
       `${sp} LoRA: load it as the primary and set this to 0.`;
   }
@@ -5844,6 +6806,35 @@ function studioKind(L, sv) {
   $("stH3Boost").checked = h3.boost !== false;           // on unless turned off
   $("stH3Boost").parentElement.style.display = V.speed_boost ? "" : "none";   // a family ability (H3 has it)
   $("stH3Early").checked = h3.early !== false;
+  $("stLoopRow").style.display = $("stLoopHint").style.display = V.pieces ? "" : "none";   // with the In pieces ability (H3)
+  $("stLoopPrompt").value = h3.loopPrompt || "";
+  $("stLoopS").value = h3.loopS || "";
+  const up = h3.up || {};                                                     // the Upscale fold (a family ability)
+  $("stUpBox").style.display = V.upscale ? "" : "none";
+  $("stUpW").value = up.w || ""; $("stUpH").value = up.h || "";
+  $("stUpDen").value = up.den || "0.4"; $("stUpSteps").value = up.steps || "3"; $("stUpSec").value = up.sec || "";
+  $("stUpAuto").checked = up.auto === true;
+  $("stUpFirst").checked = up.first !== false;
+  $("stUpGuide").value = ["full", "source"].includes(up.guide) ? up.guide : "light";
+  $("stUpGuideL").value = ["full", "source"].includes(up.guideL) ? up.guideL : "light";
+  $("stUpBias").value = up.bias || "0";
+  $("stUpAdv").checked = up.adv === true;
+  studioUpPresets("");
+  S.st.upLow = Math.max(0, Math.min(0.95, Number(up.low) || 0));
+  $("stUpRangeRow").hidden = !$("stUpAdv").checked;
+  $("stUpOwnPrompt").checked = up.ownPrompt === true;
+  $("stUpPrompt").value = up.prompt || "";
+  $("stUpPromptRow").hidden = $("stUpPromptCopy").hidden = !$("stUpOwnPrompt").checked;
+  $("stUpLast").checked = up.last !== false;
+  $("stUpWhich").value = ["baseline", "both"].includes(up.which) ? up.which : "tweaked";
+  S.st.upVideo = null; studioUpVideoDraw();                                   // the fold's own video, as remembered
+  if ($("stUpVideoPath")) $("stUpVideoPath").value = "";
+  if (V.upscale && up.video && up.video.path) studioUpVideoSet(up.video.path, Object.assign({which: up.which}, up.video));
+  $("stUpBox").open = up.open === true;
+  $("stH3Pieces").checked = h3.pieces === true;          // off unless turned on
+  $("stH3PiecesBox").style.display = V.pieces ? "" : "none";                  // a family ability (H3 has it)
+  $("stH3PieceS").value = h3.pieceS || "";
+  studioLenOther();
   S.st.kf = h3.kf || {};
   S.st.kfRect = h3.kfRect || {};
   studioClipNote();
@@ -5886,7 +6877,8 @@ function studioSlots() {
     const up = uploadButton({kind: "path", key: "STUDIO_" + slot}, input, set);
     host.append(el("div", {class: "st-slot"}, el("span", {class: "field-label", text: label + ":"}), thumb,
       el("div", {}, el("div", {class: "field-row"}, input,
-        el("button", {class: "btn", text: "Choose…", onclick: () => pick(input.value || S.imageFolder, false, set)}), up.btn,
+        el("button", {class: "btn", text: "Choose…", onclick: () => pick(input.value || stDir(slot) || S.imageFolder, false,
+          (p) => { stDirKeep(slot, p); set(p); })}), up.btn,
         el("button", {class: "btn", text: "Re-crop", onclick: () => S.st.kf[slot] && set(S.st.kf[slot])}),
         el("button", {class: "btn", text: "Clear", onclick: () => set("")}), info), up.status)));
     show();
@@ -5909,15 +6901,18 @@ function studioSlotThumb(cv, path, rect) {
   img.src = mediaUrl(path);
 }
 
-function studioCrop(path, initial, ok, cancel) {
+function studioCrop(path, initial, ok, cancel, opt) {
   // the desktop's crop window: the photo fitted, a box locked to the clip's shape (W x H) - drag to move, drag a
   // corner to resize. ok([x0, y0, x1, y1] in the photo's pixels); cancel() leaves things as they were.
-  const W = Number($("stH3W").value) || 640, H = Number($("stH3H").value) || 768, aspect = W / H;
+  // opt (Upscale's own video): {url: the picture shown, W, H: the shape, sw, sh: the size the box is measured in,
+  // fit(w, h): the size a box that large is made at - given, a corner changes the box's shape as well as its size}
+  const o = opt || {};
+  const W = o.W || Number($("stH3W").value) || 640, H = o.H || Number($("stH3H").value) || 768, aspect = W / H;
   const cv = $("cropCanvas"), ctx = cv.getContext("2d"), img = new Image();
-  $("cropTitle").textContent = `Crop to the clip's shape (${W}×${H})`;
+  $("cropTitle").textContent = o.title || `Crop to the clip's shape (${W}×${H})`;
   img.onerror = () => { $("stStatus").textContent = "Couldn't open that photo."; if (cancel) cancel(); };
   img.onload = () => {
-    const sw = img.naturalWidth, sh = img.naturalHeight;
+    const sw = o.sw || img.naturalWidth, sh = o.sh || img.naturalHeight;
     const scale = Math.min((window.innerWidth * 0.9 - 40) / sw, (window.innerHeight * 0.85 - 200) / sh, 1);
     const dw = Math.max(1, Math.round(sw * scale)), dh = Math.max(1, Math.round(sh * scale));
     cv.width = dw; cv.height = dh;
@@ -5938,7 +6933,8 @@ function studioCrop(path, initial, ok, cancel) {
       for (const [hx, hy] of [[box.x0, box.y0], [box.x1, box.y0], [box.x0, box.y1], [box.x1, box.y1]])
         ctx.fillRect(hx - HANDLE, hy - HANDLE, HANDLE * 2, HANDLE * 2);
       const r = src();
-      $("cropSize").textContent = `crop ${r[2] - r[0]}×${r[3] - r[1]} of ${sw}×${sh} → ${W}×${H}`;
+      const to = o.fit ? o.fit(r[2] - r[0], r[3] - r[1]) : [W, H];
+      $("cropSize").textContent = `crop ${r[2] - r[0]}×${r[3] - r[1]} of ${sw}×${sh} → ${to[0]}×${to[1]}`;
     };
     const at = (e) => { const b = cv.getBoundingClientRect(); return [(e.clientX - b.left) * dw / b.width, (e.clientY - b.top) * dh / b.height]; };
     let drag = null;
@@ -5963,10 +6959,13 @@ function studioCrop(path, initial, ok, cancel) {
         const c = drag.c, east = c === "ne" || c === "se", south = c === "sw" || c === "se";
         const ax = east ? box.x0 : box.x1, ay = south ? box.y0 : box.y1;
         let w = Math.abs(Math.min(Math.max(x, 0), dw) - ax), h = Math.abs(Math.min(Math.max(y, 0), dh) - ay);
-        w = Math.max(MIN_W, w, h * aspect); h = w / aspect;
         const maxW = east ? dw - ax : ax, maxH = south ? dh - ay : ay;
-        if (w > maxW) { w = maxW; h = w / aspect; }
-        if (h > maxH) { h = maxH; w = h * aspect; }
+        if (o.fit) { w = Math.min(maxW, Math.max(MIN_W, w)); h = Math.min(maxH, Math.max(MIN_W, h)); }   // any shape
+        else {
+          w = Math.max(MIN_W, w, h * aspect); h = w / aspect;
+          if (w > maxW) { w = maxW; h = w / aspect; }
+          if (h > maxH) { h = maxH; w = h * aspect; }
+        }
         box = {x0: east ? ax : ax - w, x1: east ? ax + w : ax, y0: south ? ay : ay - h, y1: south ? ay + h : ay};
       }
       draw();
@@ -5979,22 +6978,32 @@ function studioCrop(path, initial, ok, cancel) {
     draw();
     $("cropModal").classList.add("active");
   };
-  img.src = mediaUrl(path);
+  img.src = o.url || mediaUrl(path);
 }
 
 function studioH3Remember() {
   try {
     const d = stSaved();
     d.video = d.video || {};
-    d.video[(S.st.layout || {}).key || "minimax"] = {model: $("stH3Model").value, base: $("stH3Base").value, len: $("stH3Len").value, w: $("stH3W").value,
+    d.video[(S.st.layout || {}).key || "minimax"] = {model: $("stH3Model").value, base: $("stH3Base").value, len: $("stH3Len").value,
+      lenS: $("stH3LenS").value, w: $("stH3W").value,
       h: $("stH3H").value, steps: $("stH3Steps").value, turbo: $("stH3Turbo").value,
-      sound: $("stH3Sound").checked, boost: $("stH3Boost").checked, early: $("stH3Early").checked, kf: S.st.kf,
+      sound: $("stH3Sound").checked, boost: $("stH3Boost").checked, early: $("stH3Early").checked, pieces: $("stH3Pieces").checked, pieceS: $("stH3PieceS").value, loopPrompt: $("stLoopPrompt").value, loopS: $("stLoopS").value,
+      up: {w: $("stUpW").value, h: $("stUpH").value, den: $("stUpDen").value, steps: $("stUpSteps").value, sec: $("stUpSec").value, auto: $("stUpAuto").checked, first: $("stUpFirst").checked, last: $("stUpLast").checked, guide: $("stUpGuide").value, guideL: $("stUpGuideL").value, bias: $("stUpBias").value, adv: $("stUpAdv").checked, low: S.st.upLow || 0, ownPrompt: $("stUpOwnPrompt").checked, prompt: $("stUpPrompt").value, which: $("stUpWhich").value, open: $("stUpBox").open, video: S.st.upVideo ? {path: S.st.upVideo.path, rect: S.st.upVideo.rect, a: S.st.upVideo.a, b: S.st.upVideo.b} : null}, kf: S.st.kf,
       kfRect: S.st.kfRect};
     localStorage.setItem(ST_KEY, JSON.stringify(d));
   } catch (e) { /* private window */ }
 }
 
-function studioExtra() {
+// which panes render: the ones on screen (the arrows between them hide one)
+function studioPanes() {
+  if (S.st.noLora) return "both";                     // no LoRA: one render serves both (nothing moved)
+  return S.st.split === "tweak" ? "tweaked" : S.st.split === "base" ? "baseline" : "both";
+}
+
+function studioExtra() { return {...studioExtraKind(), panes: studioPanes()}; }
+
+function studioExtraKind() {
   // what a clip or a song needs beyond the sliders
   const L = S.st.layout;
   if (L.kind === "audio") return {audio: studioAceExtra()};
@@ -6003,10 +7012,13 @@ function studioExtra() {
   const w = Number($("stH3W").value) || 640, h = Number($("stH3H").value) || 768;     // the clip at its Width x Height
   const ref = !!V.references[$("stH3Model").value];
   const slots = ref ? ["ref1", "ref2"] : (V.frame_slots || ["first", "last"]);
-  return {video: {frames: V.length_frames[$("stH3Len").value] || 22, width: w, height: h,
+  return {video: {frames: studioClipFrames(V), width: w, height: h,
     steps: Math.max(1, Math.min(40, parseInt($("stH3Steps").value, 10) || 4)),
     turbo: Math.max(0, Math.min(1.5, Number($("stH3Turbo").value) || 0)), sound: $("stH3Sound").checked,
     speed_boost: !!V.speed_boost && $("stH3Boost").checked, early: $("stH3Early").checked,
+    pieces: !!V.pieces && $("stH3Pieces").checked, piece: studioPieceFrames(V),
+    loop_back: S.st.loopBack || null,
+    upscale: V.upscale && (S.st.upNow || S.st.upPrev || $("stUpAuto").checked) ? Object.assign(studioUpscale(V), {now: !!S.st.upNow, preview: S.st.upPrev || 0}) : null,
     negative: $("stNeg").value.trim()},
     keyframes: slots.filter((s) => S.st.kf[s]).map((s) => ({slot: s, path: S.st.kf[s], rect: S.st.kfRect[s] || null})),
     ref_mode: ref};
@@ -6130,8 +7142,17 @@ function songLoad(side, url, gen, actUrl) {
   }
   songMark();
 }
+function songDrop(side) {                           // a side not rendered this time: nothing of it left to play
+  const p = songPlayer(side);
+  try { p.pause(); } catch (e) { /* not playing */ }
+  if (S.song.side === side) S.song.side = null;
+  delete S.song.src[side]; delete S.song.peaks[side]; delete S.song.act[side];
+  p.removeAttribute("src");
+  try { p.load(); } catch (e) { /* nothing loaded */ }
+  songMark(); songDraw();
+}
 function songPlay(side, at) {
-  if (!songHas(side)) { $("stStatus").textContent = side === "nolora" ? "The No LoRA song renders after the first preview." :
+  if (!songHas(side)) { $("stStatus").textContent = side === "nolora" ? "The No LoRA song renders after the first render." :
     "That song is not rendered yet."; return; }
   let pos = at ?? songNow();
   const [a, b] = songSpan(), d = songDur(side) || Infinity;
@@ -6170,11 +7191,10 @@ function songMark() {
   $("stSongSave").style.pointerEvents = t ? "" : "none";
   $("stSongSave").style.opacity = t ? "" : "0.5";
   if (t) {
-    const lora = ($("stPrimary").value.trim().split(/[\\/]/).pop() || "song").replace(/\.safetensors$/i, "");
+    const lora = ($("stPrimary").value.trim().split(/[\\/]/).pop() || "base").replace(/\.safetensors$/i, "");
     const seed = ($("stSeed") && $("stSeed").value.trim()) || "";
     const name = `${lora}_tweaked${seed ? "_seed" + seed : ""}.wav`;
-    $("stSongSave").href = t + "&dl=" + encodeURIComponent(name);
-    $("stSongSave").setAttribute("download", name);
+    $("stSongSave").href = t + "&dl=" + encodeURIComponent(name);     // another device's copy
   }
 }
 function songRegion(r) {
@@ -6182,7 +7202,7 @@ function songRegion(r) {
   S.st.region = r;
   if (r) $("stSongLoop").checked = true;
   studioAceRemember();
-  if ($("stSrcOn").checked && $("stSrcMode").value === "repaint") studioPending();    // Repaint remakes it at Update
+  if ($("stSrcOn").checked && $("stSrcMode").value === "repaint") studioPending();    // Repaint remakes it at Render
   if (songPlaying()) songPlay(S.song.side, r ? r[0] : undefined);
   else if (r) S.song.pos = r[0];
   for (const s of Object.keys(SONG_SIDES)) songPlayer(s).loop = $("stSongLoop").checked && !r;
@@ -6366,8 +7386,8 @@ function wireStudioAce() {
   for (const id of ["stPbOn", "stSrcOn", "stSndOn", "stSrcMode", "stPbKeep", "stPbBlend", "stSrcFollow", "stSrcDenoise", "stSrcStrength"])
     $(id).addEventListener("change", change);
   for (const id of ["stPbBlend"]) $(id).addEventListener("input", studioAceLayout);
-  // typed text and new files render on Update, as the prompt does
-  const typed = () => { studioAceRemember(); if (S.st.ready) $("stStart").textContent = "Update"; };
+  // typed text and new files render on Render, as the prompt does
+  const typed = () => { studioAceRemember(); if (S.st.ready) $("stStart").textContent = "Render"; };
   for (const id of ["stPromptB", "stSrcPath", "stSndPath"]) $(id).addEventListener("input", typed);
   for (const [id, host] of [["stSrcPath", "stSrcBtns"], ["stSndPath", "stSndBtns"]]) {
     const input = $(id), set = (p) => { input.value = p; studioAceRemember(); studioPending(); };
@@ -6423,8 +7443,8 @@ function studioEq(role, on, restore = true) {
   for (const id of [pathId, pickId, scaleId]) $(id).disabled = on;
   $(btnId).classList.toggle("btn-primary", on);
   if (on) {
-    if (role === "primary") { $("stStatus").textContent = "Model EQ as the primary: press Start / Update to load it (1.0 = the stock model).";
-      if (S.st.ready) $("stStart").textContent = "Update"; }
+    if (role === "primary") { $("stStatus").textContent = "Model EQ as the primary: press Start / Render to load it (1.0 = the stock model).";
+      if (S.st.ready) $("stStart").textContent = "Render"; }
     else if (S.st.ready) api("/api/studio/donor", {path: L.model_eq}).then(studioPoll).catch((e) => { $("stStatus").textContent = e.message; });
     stRemember();
     return;
@@ -6435,8 +7455,8 @@ function studioEq(role, on, restore = true) {
   $(scaleId).value = prevScale || "1";
   if (role === "primary") {
     $(pathId).value = prev;
-    $("stStatus").textContent = "Model EQ Mode off: the primary is your own LoRA again - press Update to load it.";
-    if (S.st.ready) $("stStart").textContent = "Update";
+    $("stStatus").textContent = "Model EQ Mode off: the primary is your own LoRA again - press Render to load it.";
+    if (S.st.ready) $("stStart").textContent = "Render";
   } else {
     $(pathId).value = prev;
     if (S.st.ready) api("/api/studio/donor", {path: prev}).then(() => { studioPoll(); studioPending(); });
@@ -6594,7 +7614,7 @@ function studioMixNotes(n) {
 
 // ---- the metrics strip (the desktop's pop-out strip): paired numbers for the renders on screen ----
 function studioMetricsShow() {
-  const L = S.st.layout, on = !!L && L.kind !== "audio";
+  const L = S.st.layout, on = !!L && L.kind !== "audio" && studioPanes() === "both" && !S.st.noBase && !S.st.noTweak;
   $("stMetrics").style.display = on ? "" : "none";
   const ref = (stSaved().metricsRef) || "";
   $("stMetRefName").textContent = ref ? ref.split(/[\\/]/).pop() : "(none)";
@@ -6711,6 +7731,7 @@ function studioMapsAfterRender(same) {
   if (!m) return;
   m.data = null;
   $("stMapCanvas").style.display = "none";
+  if (S.st.noTweak) { if (m.kind) stMapNote("Maps are drawn over the Tweaked picture: show it and press Render."); return; }
   // nothing moved (Reset All): What your tweaks change has nothing to show - the overlay goes, nothing is calculated
   if (m.kind === "tweak" && same) {
     stMapNote("Nothing to show yet: move a slider, and when the Tweaked picture has rendered, the map appears here.");
@@ -6793,7 +7814,8 @@ function stMapDrawNow() {
 
 async function studioMetrics() {
   const L = S.st.layout;
-  if (!L || L.kind === "audio" || !S.st.shown) return;
+  studioMetricsShow();
+  if (!L || L.kind === "audio" || !S.st.shown || $("stMetrics").style.display === "none") return;
   const gen = (S.st.metGen = (S.st.metGen || 0) + 1), ref = stSaved().metricsRef || "";
   const chips = {like: "stMetLike", grid: "stMetGrid", tex: "stMetTex", clip: "stMetClip", sat: "stMetSat"};
   const put = (k, text, cls) => { const c = $(chips[k]); c.textContent = text; c.className = "st-chip" + (cls ? " " + cls : ""); };
@@ -6822,7 +7844,8 @@ function wireStudioMetrics() {
     try { const d = stSaved(); d.metricsRef = p || ""; localStorage.setItem(ST_KEY, JSON.stringify(d)); } catch (e) { /* private window */ }
     studioMetricsShow(); studioMetrics(); studioMapsShow();
   };
-  $("stMetRefPick").addEventListener("click", () => pick(stSaved().metricsRef || refStart(), false, setRef));
+  $("stMetRefPick").addEventListener("click", () => pick(stSaved().metricsRef || stDir("metrics") || refStart(), false,
+    (p) => { stDirKeep("metrics", p); setRef(p); }));
   $("stMetRefClear").addEventListener("click", () => setRef(""));
 }
 
@@ -6899,7 +7922,7 @@ async function studioSetupLoad(name) {
   await studioSetupApply(d, name);
 }
 
-async function studioSetupApply(d, name) {        // a saved setup, or one read from a picture Download tweaked saved
+async function studioSetupApply(d, name) {        // a saved setup, or one read from a picture Save tweaked saved
   const fam = d.family && [...$("stFamily").options].some((o) => o.value === d.family) ? d.family : $("stFamily").value;
   if (fam !== $("stFamily").value) { $("stFamily").value = fam; await studioFamily(); stRemember(); }
   const v = d.values || {};
@@ -6960,7 +7983,7 @@ async function studioSetupMix() {
   studioSchedule();
 }
 
-// a PNG's fizgig_studio_setup text (Download tweaked writes it), or null
+// a PNG's fizgig_studio_setup text (Save tweaked writes it), or null
 function studioSetupFromPng(buf) {
   const u = new Uint8Array(buf), dv = new DataView(buf);
   if (u.length < 8 || u[0] !== 0x89 || u[1] !== 0x50) return null;
@@ -6984,14 +8007,37 @@ function wireStudioSetups() {
   $("stSetupSave").addEventListener("click", () => studioSetupSave(false));
   $("stSetupList").addEventListener("change", () => { const n = $("stSetupList").value; $("stSetupList").value = ""; if (n) studioSetupLoad(n); });
   studioSetupList();
-  // Download tweaked (a still): the setup goes up first, so the server writes it into the PNG
-  $("stDlTweak").addEventListener("click", async (e) => {
-    if ($("stDlTweak").dataset.go || (S.st.layout && S.st.layout.kind !== "stills")) return;
-    e.preventDefault();
-    try { await api("/api/studio/download_setup", {data: studioSetupData()}); } catch (err) { /* the picture alone */ }
-    $("stDlTweak").dataset.go = "1"; $("stDlTweak").click(); delete $("stDlTweak").dataset.go;
+  // Save original / tweaked (and the song's Save): straight into Preferences' Studio outputs folder (images,
+  // videos or songs), no Save window. A tweaked still sends the setup first, so the picture carries it. Viewed from
+  // another device (a pod, a phone), the file is also downloaded to that device.
+  for (const id of ["stDlBase", "stDlTweak", "stSongSave"]) {
+    $(id).addEventListener("click", async (e) => {
+      const b = $(id);
+      if (b.dataset.go) return;                       // the browser's download (another device)
+      e.preventDefault();
+      const tweak = id !== "stDlBase";
+      if (tweak && S.st.layout && S.st.layout.kind === "stills") {
+        try { await api("/api/studio/download_setup", {data: studioSetupData()}); } catch (err) { /* the picture alone */ }
+      }
+      try {
+        const r = await api("/api/studio/save_output", {which: tweak ? "tweaked" : "baseline"});
+        const line = r.error || (r.already ? "Already saved: " : "Saved: ") + r.path;
+        $("stDlMsg").textContent = line;
+        if (!r.error && pageIsElsewhere()) {          // a copy on this device too
+          b.setAttribute("download", r.name);
+          b.dataset.go = "1"; b.click(); delete b.dataset.go;
+        }
+      } catch (err) { $("stDlMsg").textContent = err.message; }
+    });
+  }
+  // Save every render: per model, off unless ticked (Preferences keeps it)
+  $("stAutoSave").addEventListener("change", async () => {
+    const fam = $("stFamily").value, on = $("stAutoSave").checked;
+    S.studioAutosave = {...(S.studioAutosave || {}), [fam]: on};
+    try { await api("/api/prefs", {changes: {[`studio_autosave_${fam}`]: on ? "1" : "0"}}); }
+    catch (err) { $("stDlMsg").textContent = err.message; }
   });
-  // a picture Download tweaked saved, dropped anywhere on Studio: its LoRAs, sliders and settings back
+  // a picture Save tweaked saved, dropped anywhere on Studio: its LoRAs, sliders and settings back
   const tab = $("tab-studio");
   tab.addEventListener("dragover", (e) => { if ([...e.dataTransfer.types].includes("Files")) e.preventDefault(); });
   tab.addEventListener("drop", async (e) => {
@@ -6999,7 +8045,7 @@ function wireStudioSetups() {
     if (!f || e.defaultPrevented) return;
     e.preventDefault();
     const d = studioSetupFromPng(await f.arrayBuffer());
-    if (!d || !d.fizgig_repair_setup) { $("stSetupMsg").textContent = `${f.name} has no Studio settings in it (Download tweaked saves them).`; return; }
+    if (!d || !d.fizgig_repair_setup) { $("stSetupMsg").textContent = `${f.name} has no Studio settings in it (Save tweaked saves them).`; return; }
     await studioSetupApply(d, f.name.replace(/\.png$/i, ""));
   });
 }
@@ -7007,8 +8053,218 @@ function wireStudioSetups() {
 function studioCanvas() {
   // H3: [width, height, frames, keyframes, references] of the first clip, so Auto loads the base with room for it
   if (S.st.layout.kind !== "video") return null;
-  const x = studioExtra(), n = x.keyframes.length;
-  return [x.video.width, x.video.height, x.video.frames, x.ref_mode ? 0 : n, x.ref_mode ? n : 0];
+  const x = studioExtra(), n = x.keyframes.length, P = x.video.piece;
+  // a clip in pieces: the room one piece needs (with the 12 frames of the piece before it is shown), not the whole clip
+  const long = x.video.pieces && x.video.frames > P, kf = (x.ref_mode ? 0 : n) + (long ? 12 : 0);
+  return [x.video.width, x.video.height, long ? P : x.video.frames, kf, x.ref_mode ? n : 0];
+}
+
+// The Clip row's length. "Other…" takes seconds and moves them to the nearest length on the model's frame grid
+// (H3: 17n + 5 frames at 24 fps). Past the model's own longest clip is allowed, with no upper limit: a clip too
+// long for the card fails for memory (Peter, 12 Nov 2026: longer than 20 s works in ComfyUI).
+const ST_LEN_OTHER = "Other…";
+function studioSnapFrames(V, sec) {
+  const c = V.clip, want = Math.max(0, Number(sec) || 0) * c.fps;
+  return c.offset + Math.max(0, Math.round((want - c.offset) / c.step)) * c.step;
+}
+function studioClipFrames(V) {
+  if ($("stH3Len").value !== ST_LEN_OTHER || !V.clip) return V.length_frames[$("stH3Len").value] || 22;
+  return $("stH3LenS").value.trim() ? studioSnapFrames(V, $("stH3LenS").value) : V.clip.offset + V.clip.step;
+}
+// a piece's length in frames for a clip In pieces: the box's seconds on the frame grid (no shorter than the 39 frames
+// a piece is shown plus 17 new ones), the model's own when the box is empty
+// Upscale (the fold under the Then row). Its size: the two boxes on the 32-px grid, an empty one the clip's side x 1.5
+function studioUpSize(k) {
+  const snap = (n) => Math.max(256, Math.round(n / 32) * 32);
+  const vb = $("stUpWhich").value === "video" ? studioUpVideoBase() : null;      // the loaded video's own size
+  const w = vb ? vb[0] : Number($("stH3W").value) || 768, h = vb ? vb[1] : Number($("stH3H").value) || 448;
+  return k ? [snap(w * k), snap(h * k)] : [snap(Number($("stUpW").value) || w * 1.5), snap(Number($("stUpH").value) || h * 1.5)];
+}
+function studioUpscale(V) {
+  const [width, height] = studioUpSize(), sec = Number($("stUpSec").value) || 0, den = Number($("stUpDen").value);
+  return {width, height, denoise: Math.max(0.05, Math.min(1, den > 0 ? den : 0.4)),
+    steps: Math.max(1, Math.min(20, parseInt($("stUpSteps").value, 10) || 3)),
+    section: sec > 0 && V.clip ? Math.max(22, studioSnapFrames(V, sec)) : 0, auto: $("stUpAuto").checked,
+    which: $("stUpWhich").value, first_guide: $("stUpFirst").checked, last_guide: $("stUpLast").checked,
+    guide: [$("stUpGuide").value, $("stUpGuideL").value],
+    prompt: $("stUpOwnPrompt").checked ? $("stUpPrompt").value.trim() : "",
+    bias: Math.max(-1, Math.min(1, Number($("stUpBias").value) || 0)),
+    low: $("stUpAdv").checked ? Math.max(0, Math.min(S.st.upLow || 0, (den > 0 ? den : 0.4) - 0.02)) : 0,
+    video: $("stUpWhich").value === "video" && S.st.upVideo
+      ? {path: S.st.upVideo.path, rect: S.st.upVideo.rect, start: S.st.upVideo.a, end: S.st.upVideo.b} : null};
+}
+// Upscale's own video (the fold's Video row): a file upscaled in place of a rendered clip. S.st.upVideo = {path, info
+// (its size, seconds, sound), rect (the crop placed, in its pixels; none = the middle), a, b (From and to, seconds)}
+const upVideoUrl = (p, at, side) =>
+  `/api/studio/video_frame?path=${encodeURIComponent(p)}&at=${at}&side=${side}&t=${encodeURIComponent(TOKEN)}`;
+function studioUpVideoBase() {
+  const v = S.st.upVideo;
+  if (!v || !v.info) return null;
+  return v.rect ? [v.rect[2] - v.rect[0], v.rect[3] - v.rect[1]] : [v.info.width, v.info.height];
+}
+function studioUpVideoFit(cw, ch) {
+  const [w0, h0] = studioUpSize(), k = Math.sqrt(w0 * h0 / Math.max(1, cw * ch));
+  const snap = (n) => Math.max(256, Math.round(n / 32) * 32);
+  return [snap(cw * k), snap(ch * k)];
+}
+// the Size list: the video's shape at the model's sizes (sides on the 32-px grid, one side at 768 or more)
+function studioUpVideoSizes() {
+  const sel = $("stUpVideoSize"), b = studioUpVideoBase();
+  sel.innerHTML = "";
+  if (!b) return;
+  const snap = (n) => Math.max(256, Math.round(n / 32) * 32), seen = new Set();
+  sel.append(el("option", {value: "", text: "Pick a size…"}));
+  for (const k of [2, 1.5, 1, 0.75, 2 / 3, 0.5, 0.375, 1 / 3, 0.25]) {
+    const w = snap(b[0] * k), h = snap(b[1] * k), key = w + "x" + h;
+    if (seen.has(key) || (Math.max(w, h) < 768 && k !== 1)) continue;
+    seen.add(key);
+    const o = el("option", {value: key, text: `${w} × ${h}` + (k === 1 ? " (the video's size)" : k > 1 ? ` (×${k})` : ` (${Math.round(k * 100)}%)`)});
+    o.dataset.k = k;
+    sel.append(o);
+  }
+  const now = (k) => studioUpSize(k).join("x");
+  sel.value = [...sel.options].some((o) => o.value === now()) ? now() : "";
+}
+function studioUpVideoDraw(thumbs) {
+  const v = S.st.upVideo, on = !!(v && v.info), sel = $("stUpWhich");
+  $("stUpVideoBox").hidden = !on;
+  const opt = [...sel.options].find((o) => o.value === "video");
+  if (on && !opt) sel.append(el("option", {value: "video", text: "The loaded video"}));
+  if (!on && opt) { if (sel.value === "video") sel.value = "tweaked"; opt.remove(); }
+  if (!on) return;
+  const i = v.info, fps = S.st.layout.video.clip.fps, r2 = (n) => Math.round(n * 100) / 100;
+  $("stUpVideoInfo").textContent = `${i.width} × ${i.height}, ${r2(i.seconds)} s` + (i.has_audio ? "" : ", no sound");
+  $("stUpVideoCropSay").textContent = v.rect ? `crop ${v.rect[2] - v.rect[0]} × ${v.rect[3] - v.rect[1]}` : "the whole frame";
+  studioUpVideoSizes();
+  $("stUpVideoA").value = r2(v.a); $("stUpVideoB").value = r2(v.b);
+  // the strip: frames across the whole video (made once per file), the part to upscale bright over it
+  const len = Math.max(0.01, i.seconds), sel2 = $("stUpVideoSel"), pics = $("stUpVideoPics");
+  sel2.style.left = (v.a / len * 100) + "%"; sel2.style.width = (Math.max(0, v.b - v.a) / len * 100) + "%";
+  if (pics.dataset.path !== v.path) {
+    pics.dataset.path = v.path;
+    pics.innerHTML = "";
+    for (let j = 0; j < 12; j++) pics.append(el("img", {alt: "", loading: "lazy", src: upVideoUrl(v.path, r2((j + 0.5) / 12 * len), 200)}));
+  }
+  const want = Math.floor((v.b - v.a) * fps + 1e-3), n = want >= 22 ? 17 * Math.floor((want - 5) / 17) + 5 : 0;
+  $("stUpVideoLen").textContent = n
+    ? `${r2(n / fps)} seconds from ${r2(v.a)} s are upscaled (${n} frames, the nearest length the model makes)`
+    : `Too short: it needs at least ${r2(22 / fps)} seconds between From and to`;
+  if (thumbs) { $("stUpVideoAImg").src = upVideoUrl(v.path, v.a, 440); $("stUpVideoBImg").src = upVideoUrl(v.path, v.b, 440); }
+}
+// a video picked (saved: the one remembered, with its crop and its From and to), or "" to take it away
+async function studioUpVideoSet(path, saved) {
+  const box = $("stUpVideoPath");
+  if (!path) {
+    S.st.upVideo = null;
+    if (box) box.value = "";
+    studioUpVideoDraw(); studioUpSummary(); studioH3Remember();
+    return;
+  }
+  let info;
+  try { info = await api("/api/studio/video_info?path=" + encodeURIComponent(path)); }
+  catch (e) { if (!saved) $("stStatus").textContent = e.message; return; }
+  const keep = saved && saved.path === path ? saved : {};
+  const b = Number(keep.b) > 0 ? Math.min(Number(keep.b), info.seconds) : info.seconds;
+  S.st.upVideo = {path, info, rect: Array.isArray(keep.rect) ? keep.rect : null, a: Math.max(0, Math.min(Number(keep.a) || 0, b)), b};
+  if (box) box.value = path;
+  studioUpVideoDraw(true);
+  if (!saved) {
+    // a new video is what Upscale works on, at its own shape and near a megapixel (or its own size when smaller)
+    $("stUpWhich").value = "video";
+    const fits = [...$("stUpVideoSize").options].filter((o) => o.value && Number(o.dataset.k) <= 1)
+      .map((o) => o.value.split("x").map(Number)).sort((p, q) => q[0] * q[1] - p[0] * p[1]);
+    const pickd = fits.find(([w, h]) => w * h <= 1100000) || fits[fits.length - 1];
+    if (pickd) [$("stUpW").value, $("stUpH").value] = pickd;
+  } else if (saved.which === "video") $("stUpWhich").value = "video";
+  studioUpVideoSizes(); studioUpSummary(); studioH3Remember();
+  // a new video: choose what of the frame is used straight away, as a photo's crop is placed when it is picked. The
+  // box starts as the whole frame in the nearest shape the model's sizes allow; Cancel keeps that
+  if (!saved) $("stUpVideoCrop").click();
+}
+// The fold's presets: the built-in ones, then your own (kept on the server beside Studio's block presets, under the
+// model's key + "_upscale"). A preset holds the look, never the size, the prompt or which clip
+const UP_PRESETS = {
+  standard: {den: 0.4, steps: 3, sec: "", bias: 0, adv: false, low: 0, first: true, last: true},
+  creative: {den: 0.97, steps: 2, sec: "2.33", bias: 0.8, adv: true, low: 0, first: false, last: false},
+  creative2: {den: 0.99, steps: 2, sec: "2.33", bias: 0, adv: true, low: 0, first: false, last: false},
+  creative3: {den: 0.98, steps: 4, sec: "2.33", bias: -0.4, adv: true, low: 0, first: false, last: false},
+};
+function studioUpPresetKey() { return ((S.st.layout || {}).key || "minimax") + "_upscale"; }
+async function studioUpPresets(pick) {
+  const sel = $("stUpPreset");
+  const user = (await api("/api/studio/presets?family=" + encodeURIComponent(studioUpPresetKey())).catch(() => ({user: []}))).user;
+  sel.innerHTML = "";
+  sel.append(el("option", {value: "", text: "Pick a preset…"}), el("option", {value: "standard", text: "✨ Standard"}),
+    el("option", {value: "creative", text: "✨ Creative: light"}),
+    el("option", {value: "creative2", text: "✨ Creative: strong"}),
+    el("option", {value: "creative3", text: "✨ Creative: maximum"}));
+  if (user.length) sel.append(el("optgroup", {label: "Your presets"}, ...user.map((n) => el("option", {value: "u:" + n, text: n}))));
+  sel.value = pick && [...sel.options].some((o) => o.value === pick) ? pick : "";
+  $("stUpPresetDel").hidden = !sel.value.startsWith("u:");
+}
+// the noise levels an upscale's steps run through (minimax/upscale.py low_sigmas: the model's shift-12 spacing)
+function studioUpLevels(u) {
+  const p = Math.pow(3, u.bias), tOf = (s) => s / (12 - 11 * s), t0 = tOf(u.denoise), tl = tOf(u.low || 0), out = [];
+  const add = (t) => out.push(Math.round(12 * t / (1 + 11 * t) * 100) / 100);
+  if (!(u.low > 0)) { for (let i = 0; i <= u.steps; i++) add(t0 * Math.pow(1 - i / u.steps, p)); return out; }
+  for (let i = 0; i < u.steps; i++) add(i === 0 ? t0 : tl + (t0 - tl) * Math.pow(1 - i / (u.steps - 1), p));
+  out.push(0);
+  return out;
+}
+// Advanced: the noise range bar. Left is all noise, right is none; the section runs from Denoise to the low end
+function studioUpRangeDraw(u) {
+  const sel = $("stUpRangeSel"), lv = studioUpLevels(u);
+  sel.style.left = ((1 - u.denoise) * 100) + "%";
+  sel.style.width = ((u.denoise - u.low) * 100) + "%";
+  $("stUpRangeDots").innerHTML = lv.slice(0, u.steps).map((s) => `<i style="left:${(1 - s) * 100}%"></i>`).join("");
+  $("stUpRangeSay").textContent = u.low > 0
+    ? `${u.steps} step${u.steps === 1 ? "" : "s"} between ${u.denoise} and ${u.low}, then straight to clean`
+    : `${u.steps} step${u.steps === 1 ? "" : "s"} from ${u.denoise} all the way down to clean`;
+}
+// the longest section that fits this card at the fold's size (minimax/upscale.py room_positions), beside the Sections box
+function studioUpRoom(V, u) {
+  const [k, kf] = Array.isArray(S.st.upRoom) ? S.st.upRoom : [0, 0], el = $("stUpRoom");   // the card's room in latent positions, guide frames
+  if (!k || !V.clip) { el.textContent = ""; return; }
+  const n = Math.floor((Math.floor(k / ((u.width >> 4) * (u.height >> 4))) - kf - 2) / 5), frames = n >= 1 ? 17 * n + 5 : 0;
+  const secs = (f) => Math.round(f / V.clip.fps * 10) / 10, want = u.section || 124;
+  el.textContent = !frames ? `${u.width} × ${u.height} is too large for this card`
+    : want > frames ? `too long for this card at ${u.width} × ${u.height}: up to about ${secs(frames)} s fits`
+    : `up to about ${secs(frames)} s fits this card at ${u.width} × ${u.height}`;
+  el.style.color = !frames || want > frames ? "var(--warning, var(--accent-text))" : "";
+}
+// the fold's heading says what is set, so it reads without being opened
+function studioUpSummary() {
+  const L = S.st.layout, V = L && L.kind === "video" ? L.video : null;
+  if (!V || !V.upscale) return;
+  const u = studioUpscale(V);
+  $("stUpLevels").textContent = "noise levels " + studioUpLevels(u).join(" → ");
+  studioUpRangeDraw(u); studioUpRoom(V, u);
+  $("stUpSum").textContent = `to ${u.width} × ${u.height}, denoise ${u.denoise}, ${u.steps} step${u.steps === 1 ? "" : "s"}`
+    + (u.first_guide ? (u.last_guide ? "" : ", no last guide frame") : (u.last_guide ? ", no first guide frame" : ", no guide frames"))
+    + (u.first_guide && u.guide[0] !== "light" ? (u.guide[0] === "source" ? ", first frame as the source" : ", first frame at the Denoise") : "")
+    + (u.last_guide && u.guide[1] !== "light" ? (u.guide[1] === "source" ? ", last frame as the source" : ", last frame at the Denoise") : "")
+    + (u.low > 0 ? `, noise range ${u.low} to ${u.denoise}` : "")
+    + (u.bias > 0 ? ", steps weighted low" : u.bias < 0 ? ", steps weighted high" : "") + (u.prompt ? ", its own prompt" : "")
+    + ({baseline: ", the Baseline clip", both: ", both clips", video: ", the loaded video"}[u.which] || "") + (u.auto ? ", after every render" : "");
+  if (S.st.upVideo) studioUpVideoSizes();
+}
+function studioPieceFrames(V) {
+  const s = $("stH3PieceS").value.trim();
+  return V.pieces && V.clip && s ? Math.max(56, studioSnapFrames(V, s)) : (V.pieces || 0);
+}
+function studioLenOther(snap) {
+  const L = S.st.layout, V = L && L.kind === "video" ? L.video : null, box = $("stH3LenS"), note = $("stH3LenNote");
+  $("stH3PieceRow").style.display = V && V.pieces && $("stH3Pieces").checked ? "" : "none";
+  if (snap && V && V.pieces && V.clip && $("stH3PieceS").value.trim())
+    $("stH3PieceS").value = String(Math.round(studioPieceFrames(V) / V.clip.fps * 100) / 100);
+  const other = !!V && !!V.clip && $("stH3Len").value === ST_LEN_OTHER;
+  box.style.display = other ? "" : "none";
+  note.textContent = "";
+  if (!other) return;
+  const f = studioClipFrames(V), c = V.clip, secs = (n) => String(Math.round(n / c.fps * 100) / 100);
+  if (snap && box.value.trim()) box.value = secs(f);
+  const pf = studioPieceFrames(V), P = V.pieces && $("stH3Pieces").checked && f > pf ? 1 + Math.ceil((f - pf) / (pf - 39)) : 0;
+  note.textContent = `${f} frames (${secs(f)} s)` + (P ? `, in ${P} pieces of up to ${secs(pf)} s` : f > c.max ? `, past the model's ${secs(c.max)} s range` : "");
 }
 
 // the clip row's line under the boxes: what the Steps and speed-LoRA boxes give (a model with a speed LoRA)
@@ -7035,6 +8291,9 @@ function studioNegRow() {
 }
 
 // ---- the sliders ----
+// a primary slider's bounds: in Frankenstein mode a share of the other model's block, 0 to 1; else a LoRA's -3 to 3
+const stLo = () => (S.st.frank ? 0 : -3), stHi = () => (S.st.frank ? 1 : 3);
+const stClampP = (v) => Math.max(stLo(), Math.min(stHi(), v));
 const stFmt = (v) => Math.abs(v - 1) < 1e-9 ? "1.00" : (v >= 0 ? "+" : "") + v.toFixed(2);
 function studioRows() {
   const host = $("stBlocks");
@@ -7045,7 +8304,64 @@ function studioRows() {
       el("div", {}, ...g.blocks.slice(half).map(studioRow)));
     host.append(el("div", {class: "st-group"}, el("h3", {text: g.label}), cols));
   }
+  studioFrankRanges();
   studioActivity();
+}
+
+// the blend's save card: a progress bar while the new base is written, then where it went (or why it couldn't)
+function studioFrankMsg(st) {
+  const box = $("stFrankMsg"), gb = (b) => (b / 1e9).toFixed(1);
+  const s = st.frank_saving;
+  $("stFrankExport").disabled = !!s;
+  if (s) {
+    const bar = el("progress", {max: s.total || 1, value: s.done || 0, class: "st-frank-bar"});
+    box.replaceChildren(el("div", {class: "field-row"}, bar, el("span", {class: "field-hint", text: s.total ?
+      `Writing the new base model… ${gb(s.done)} of ${gb(s.total)} GB` : "Getting the blend ready to write…"})));
+    return;
+  }
+  S.st.frankSaving = false;
+  if (st.frank_error) box.replaceChildren(el("div", {class: "problems", text: st.frank_error}));
+  else if (st.frank_exported) box.replaceChildren(el("div", {class: "field-hint st-saved",
+    text: `Saved: ${st.frank_exported}${st.frank_saved_gb ? ` (${st.frank_saved_gb} GB)` : ""}`}));
+}
+
+// Frankenstein mode (a family's frankenstein_with): another base model blended in block by block
+function studioFrankAsked() {
+  return !!((S.st.layout || {}).frankenstein || []).length && $("stFrank").checked;
+}
+// the tick alone hides the LoRA rows (primary, donor, their mixes): the mode loads no LoRA, so nothing typed there counts
+function studioFrankTick() {
+  const on = studioFrankAsked();
+  if (on !== !!S.st.frank) studioFrankEnter(on, ((S.st.layout || {}).frankenstein || [])[0] || "");
+  else studioFrankUi();
+}
+// the page's side of the mode (from the tick): LoRA rows, lucky limits, the note. What needs the mode LOADED - the Save
+// blend row, Save repaired LoRA out of the way - goes by the "frankenstein" class the status poll sets.
+function studioFrankUi() {
+  const on = !!S.st.frank;
+  $("tab-studio").classList.toggle("frank-asked", on);
+  // rolls from 0 to 0.6 (Peter): past about 0.75, and with many blocks rolled at once, the sweep's blends broke up
+  if (on) { $("stLuckyLo").value = "0"; $("stLuckyHi").value = "0.6"; }
+  else if ($("stLuckyHi").value === "0.6" && $("stLuckyLo").value === "0") $("stLuckyHi").value = "1.5";   // the LoRA default
+  // the switch shows the mode; one short line says what's blended in (the detail is on the button's tooltip)
+  document.querySelectorAll("#stModeSeg .btn").forEach((b) => b.classList.toggle("active", (b.dataset.frank === "1") === on));
+  $("stFrankNote").textContent = on ? `Blending in ${S.st.frankName}: each slider is how much of that block comes from it.` : "";
+}
+function studioFrankRanges() {
+  // in the mode each block slider is a share of the other model's block, 0 to 1; else the LoRA's -3 to 3
+  for (const r of document.querySelectorAll("#stBlocks .st-row:not(.donor) input[type=range]")) {
+    r.min = S.st.frank ? "0" : "-3"; r.max = S.st.frank ? "1" : "3";
+  }
+}
+function studioFrankEnter(on, name) {
+  // the sliders start at 0 (the model as loaded) on entering the mode, and back at 1 (the LoRA as is) on leaving it
+  S.st.frank = on;
+  S.st.frankName = name || "";
+  studioFrankUi();
+  for (const b of Object.values(S.st.blocks)) { b.ps = on ? 0 : 1; b.pe = true; }
+  studioFrankRanges();
+  studioSync(Object.keys(S.st.blocks));
+  studioPresets();                              // the mode's own presets (and your presets for it)
 }
 
 function studioRow(b) {
@@ -7063,9 +8379,12 @@ function studioRow(b) {
       onchange: (e) => {
         const v = Number(String(e.target.value).replace(",", ".").replace(/^\+/, ""));
         if (!Number.isFinite(v)) { row._sync(); return; }
-        studioSet(b.id, sv, Math.max(-3, Math.min(3, Math.round(v * 100) / 100))); studioCommit();
+        const r = Math.round(v * 100) / 100;
+        studioSet(b.id, sv, side === "p" ? stClampP(r) : Math.max(-3, Math.min(3, r))); studioCommit();
       }});
     const btn = (t, title, f) => el("button", {class: "btn btn-sm", text: t, title, onclick: () => { f(); studioCommit(); }});
+    const flip = btn("±", "Flip the sign", () => studioSet(b.id, sv, -st()[sv]));
+    flip.classList.add("st-flip");
     const label = side === "p" ? el("span", {class: "st-label", style: b.color ? `color:${b.color}` : ""},
       b.label, b.cat ? el("small", {text: `[${b.cat}]`}) : null) : el("span", {class: "st-label", text: "donor"});
     const locks = () => side === "p" ? S.st.locks : S.st.dlocks, frozen = () => side === "p" ? S.st.frozen : S.st.dfrozen;
@@ -7078,14 +8397,17 @@ function studioRow(b) {
     const row = el("div", {class: "st-row" + (side === "d" ? " donor" : "")}, lock, tick, label, range, val,
       el("span", {class: "st-btns"},
         btn("0", "Set to 0", () => studioSet(b.id, sv, 0)), btn("1", "Set to 1", () => studioSet(b.id, sv, 1)),
-        btn("±", "Flip the sign", () => studioSet(b.id, sv, -st()[sv])),
+        flip, // ± (a sign means nothing for a blend share: hidden in Frankenstein mode)
         btn("−", "−0.1", () => studioSet(b.id, sv, Math.max(-3, Math.round((st()[sv] - 0.1) * 100) / 100))),
         btn("+", "+0.1", () => studioSet(b.id, sv, Math.min(3, Math.round((st()[sv] + 0.1) * 100) / 100))),
         btn("⇄", "Balance: the other side gets 1 − this (with a donor)", () => {
           const o = side === "p" ? "ds" : "ps", v = st()[sv];
           if (S.st.donor && v >= 0 && v <= 1) { studioSet(b.id, o, Math.round((1 - v) * 100) / 100); studioSet(b.id, "de", true); }
         })));
+    const bal = [...row.querySelectorAll(".st-btns button")].find((x) => x.textContent === "⇄");
+    if (bal) bal.classList.add("st-bal");
     row._sync = () => { tick.checked = st()[en]; range.value = st()[sv];
+      val.title = side === "p" && S.st.frank ? "Type a share from 0 to 1, then Enter" : "Type a value from -3 to 3, then Enter";
       if (document.activeElement !== val) val.value = stFmt(st()[sv]);
       const on = locks().has(b.id); lock.textContent = on ? "🔒" : "🔓"; lock.classList.toggle("on", on); };
     row._sync();
@@ -7099,6 +8421,7 @@ function studioRow(b) {
 }
 
 function studioSync(ids) {
+  if (S.st.frank) for (const b of Object.values(S.st.blocks)) b.ps = stClampP(b.ps);
   document.querySelectorAll("#stBlocks .st-block").forEach((box) => {
     if (!ids || ids.includes(box.dataset.id)) box._rows.forEach((r) => r._sync());
   });
@@ -7186,6 +8509,7 @@ function studioActivity() {
 
 function studioSet(id, k, v, live) {
   if ((k === "ds" || k === "de" ? S.st.dlocks : S.st.locks).has(id)) { studioSync([id]); return; }
+  if (k === "ps") v = stClampP(v);
   S.st.blocks[id][k] = v;
   studioSync([id]);
   studioSchedule(live);
@@ -7257,15 +8581,20 @@ function studioMastersFollow() {
 }
 
 // ---- presets and bulk ----
+// your presets are kept apart in Frankenstein mode: there a slider is a blend weight, not a LoRA strength
+function studioPresetKey() { return S.st.layout.key + (S.st.frank ? "__frankenstein" : ""); }
+function studioBuiltins() { const L = S.st.layout; return S.st.frank ? (L.frank_presets || []) : L.presets; }
+
 async function studioPresets() {
   const L = S.st.layout, sel = $("stPreset");
-  const user = (await api("/api/studio/presets?family=" + encodeURIComponent(L.key)).catch(() => ({user: []}))).user;
+  if (!L) return;
+  const user = (await api("/api/studio/presets?family=" + encodeURIComponent(studioPresetKey())).catch(() => ({user: []}))).user;
   sel.innerHTML = "";
   sel.append(el("option", {value: "", text: "Presets…"}));
-  // every model's: the primary and the donor evenly, block by block (needs a donor loaded)
-  sel.append(el("option", {value: "x:even", text: "Primary + donor, 50/50", title: "Every block both LoRAs touch: " +
-    "each at 0.5. A block only one of them touches: that one at full strength. Needs a donor LoRA loaded."}));
-  for (const p of L.presets) sel.append(el("option", {value: "b:" + p.name, text: p.name}));
+  // every model's: the primary and the donor evenly, block by block (needs a donor loaded; none in Frankenstein mode)
+  if (!S.st.frank) sel.append(el("option", {value: "x:even", text: "Primary + donor, 50/50", title: "Every block both " +
+    "LoRAs touch: each at 0.5. A block only one of them touches: that one at full strength. Needs a donor LoRA loaded."}));
+  for (const p of studioBuiltins()) sel.append(el("option", {value: "b:" + p.name, text: p.name}));
   if (user.length) sel.append(el("optgroup", {label: "Your presets"}, ...user.map((n) => el("option", {value: "u:" + n, text: n}))));
 }
 
@@ -7289,16 +8618,18 @@ async function studioPresetApply(v) {
     $("stStatus").textContent = `Primary + donor, 50/50: ${both} block(s) at 0.5 each, ${one} touched by one LoRA ` +
       "at full strength" + (S.st.locks.size + S.st.dlocks.size ? "; locked sliders left alone." : ".");
   } else if (v.startsWith("b:")) {
-    const p = L.presets.find((x) => x.name === v.slice(2));
+    const p = studioBuiltins().find((x) => x.name === v.slice(2));
+    if (!p) { $("stPreset").value = ""; return; }
+    const rest = S.st.frank ? 0 : 1;              // a block the preset doesn't name: the LoRA as is / the model as loaded
     for (const [id, b] of Object.entries(S.st.blocks)) {
       if (!S.st.dlocks.has(id)) Object.assign(b, {de: true, ds: 1});
       if (S.st.locks.has(id)) continue;
-      Object.assign(b, {pe: true, ps: 1});
+      Object.assign(b, {pe: true, ps: rest});
       if (p.keep) b.pe = p.keep.includes(L.category_of[id]);
       if (p.blocks && id in p.blocks) { b.pe = true; b.ps = Number(p.blocks[id]); }
     }
   } else {
-    const r = await api("/api/studio/preset_load", {family: L.key, name: v.slice(2)});
+    const r = await api("/api/studio/preset_load", {family: studioPresetKey(), name: v.slice(2)});
     for (const [id, bs] of Object.entries(r.blocks || {})) {
       const b = S.st.blocks[id];
       if (!b) continue;
@@ -7379,7 +8710,7 @@ function studioPresetSaveOpen() {
     const blocks = {};
     for (const [id, b] of Object.entries(S.st.blocks)) blocks[id] = {primary_enabled: b.pe, primary_strength: b.ps, donor_enabled: b.de, donor_strength: b.ds};
     try {
-      const r = await api("/api/studio/preset_save", {family: S.st.layout.key, name: name.value, blocks, overwrite: !!overwrite});
+      const r = await api("/api/studio/preset_save", {family: studioPresetKey(), name: name.value, blocks, overwrite: !!overwrite});
       if (r.exists) { msg.replaceChildren(document.createTextNode("That name is taken. "), el("button", {class: "btn btn-sm btn-danger", text: "Replace it", onclick: () => save(true)})); return; }
       host.innerHTML = ""; studioPresets(); $("stStatus").textContent = "Preset saved.";
     } catch (e) { msg.textContent = e.message; }
@@ -7401,37 +8732,119 @@ function studioState() {
 }
 
 // a setting changed (size, length, steps, seed, a LoRA's strength, the negative, a reference...): nothing renders until
-// Update, so several can change first - only the block sliders render as they move
+// Render, so several can change first - only the block sliders render as they move
+// Studio's own pick of the Samples-tab choices a model also offers here (FamilyOption.studio, e.g. H3 Image's
+// sampler): independent of the Samples tab, kept in prefs studio_opt_<KEY>, and used from the next render
+function studioOptionsDraw(L) {
+  const box = $("stOpts");
+  if (!box) return;
+  const opts = (L && L.studio_options) || [];
+  box.replaceChildren();
+  box.style.display = opts.length ? "" : "none";
+  for (const o of opts) {
+    const ex = o.explain ? explainParts(o.explain) : null;
+    const pick = (v) => async () => {
+      o.value = v;
+      try {
+        await api("/api/prefs", {changes: {[`studio_opt_${o.key}`]: v}});
+        if (S.st.ready) { await api("/api/studio/settings", {family: L.key, options: 1}); studioPending(); }
+      } catch (e) { showProblems([e.message]); }
+    };
+    const row = el("div", {class: "field-row"}, el("span", {class: "field-label", text: o.label + ":"}),
+      ...o.choices.map((c) => el("label", {class: "radio-label"}, el("input", {type: "radio", name: "stOpt_" + o.key,
+        ...(o.value === c ? {checked: true} : {}), onchange: pick(c)}), " " + c)),
+      ...(ex ? [ex.btn] : []));
+    box.append(row);
+    if (o.hint) box.append(el("div", {class: "field-hint", text: o.hint + " Studio's own choice: the Samples tab " +
+      "keeps its own for training previews."}));
+    if (ex) box.append(ex.box);
+  }
+}
+
 function studioPending() {
   if (!S.st.ready) return;
-  $("stStart").textContent = "Update";
-  $("stStatus").textContent = "Changed - press Update to render.";
+  $("stStart").textContent = "Render";
+  $("stStatus").textContent = "Changed - press Render.";
 }
 
 function studioSchedule(live) {
   if (!S.st.ready) return;
+  if (!!S.st.frank !== !!S.st.frankLoaded) {          // ticked (or unticked) since the load: Render loads it that way
+    $("stStatus").textContent = S.st.frank ? "Press Render to load Frankenstein mode: the sliders are blend shares now." :
+      "Press Render to leave Frankenstein mode: the sliders are LoRA strengths again.";
+    return;
+  }
+  if (S.st.split === "base" && !S.st.noLora) {        // sliders change Tweaked only, and it's hidden
+    $("stStatus").textContent = "Tweaked is hidden: slider changes render when you show it again and press Render.";
+    return;
+  }
   clearTimeout(S.st.timer);
   S.st.timer = setTimeout(studioRender, live ? ($("stTurbo").checked ? 150 : 400) : 100);
 }
 
 async function studioRender() {
-  if (!$("stPrompt").value.trim()) { $("stStatus").textContent = "Enter a prompt (include the LoRA's trigger word) to see previews."; return; }
-  // seed 0: random, rolled by Update / Start (studioStart) and kept while sliders and the other controls render, so
+  if (!$("stPrompt").value.trim()) { $("stStatus").textContent = "Enter a prompt (include the LoRA's trigger word), then press Render."; return; }
+  if (S.st.foreign && !(S.stq && S.stq.job)) {       // a Studio queue job loaded another model or LoRA: yours again
+    await studioAdopt();
+    return studioStart();
+  }
+  // seed 0: random, rolled by Render / Start (studioStart) and kept while sliders and the other controls render, so
   // a tweak is judged on the same picture; Baseline and Tweaked share it
   const state = studioState();
   if (state.seed === 0) {
     if (!S.st.seedUsed) studioRollSeed();
     state.seed = S.st.seedUsed;
   }
-  try { await api("/api/studio/render", {state, ...studioExtra(), ...studioMixExtra()}); studioPoll(); }
+  // Save every render saves a tweaked still with the setup inside, as Save does
+  const setup = $("stAutoSave").checked && S.st.layout && S.st.layout.kind === "stills" ? {setup: studioSetupData()} : {};
+  try {
+    const r = await api("/api/studio/render", {state, ...studioExtra(), ...studioMixExtra(), ...setup});
+    if (r.after_job) $("stStatus").textContent = "Renders when the Studio queue's job finishes…";
+    if (r.reload) { await studioAdopt(); return studioStart(); }   // a job's LoRA is loaded
+    studioPoll();
+  }
   catch (e) { $("stStatus").textContent = e.message; }
+  finally { if (S.st.upHold) S.st.upHold = S.st.upNow = S.st.upPrev = 0; }     // the held Upscale request has gone
+}
+
+// What's loaded is a Studio queue job's (or another tab's). The server compares it with this page's load: only the
+// primary LoRA differs - take it as this page's load with that primary, so studioStart swaps this page's LoRA on in
+// seconds (#394); the same primary too - render on it as it is; anything else - load again
+async function studioAdopt() {
+  S.st.foreign = false; S.st.loadedKey = "";
+  const L = S.st.layout;
+  if (!L || L.kind === "video" || studioFrankAsked()) return;
+  try {
+    const r = await api("/api/studio/adopt", studioLoadBody());
+    const fast = (document.querySelector('input[name="stDit"]:checked') || {}).value !== "full";
+    if (r.same) S.st.loadedKey = studioLoadKey(L, fast);
+    else if (r.swap) S.st.loadedKey = studioLoadKey(L, fast, r.primary || "");
+  } catch (e) { /* load again */ }
 }
 
 function studioRollSeed() { S.st.seedUsed = 1 + Math.floor(Math.random() * (2 ** 31 - 2)); }
 
+// what Start loads: the model, the LoRAs and the preview settings (Start, and each Studio queue job)
+function studioLoadBody() {
+  const L = S.st.layout;
+  const fast = (document.querySelector('input[name="stDit"]:checked') || {}).value !== "full";
+  return {family: L.key, primary: $("stPrimary").value.trim(), donor: $("stDonor").value.trim(),
+    fast, turbo: $("stTurbo").checked, negative: $("stNeg").value.trim(),
+    h3_model: L.kind === "video" ? $("stH3Model").value : "", base: L.kind === "video" ? $("stH3Base").value : "",
+    canvas: studioCanvas(), frankenstein: studioFrankAsked()};
+}
+
+// what a loaded model is: the model, the primary and the preview settings - a change of any is a reload at Render
+function studioLoadKey(L, fast, primary) {
+  return [L.key, primary === undefined ? $("stPrimary").value.trim() : primary, fast, L.kind === "video" ? $("stH3Model").value + $("stH3Base").value : "",
+    (L.render_choice || {}).value || "", L.follow_ck || "", L.follow_look || "", L.follow_turbo || "",
+    studioFrankAsked() ? "frank" : ""].join("|");
+}
+
 async function studioStart() {
   stRemember();
-  if (seedOf("stSeed") === 0) studioRollSeed();      // Update with seed 0: a new random picture
+  // Render with seed 0: a new random picture (not for an Upscale: it works on the clip already rendered)
+  if (seedOf("stSeed") === 0 && !S.st.upHold) studioRollSeed();
   const L = S.st.layout;
   try {
     const st = await api("/api/studio/status");
@@ -7440,8 +8853,7 @@ async function studioStart() {
     const rc = await api("/api/studio/render_choice?family=" + encodeURIComponent(L.key)).catch(() => null);
     if (rc && rc.key === L.key) Object.assign(L, rc);
     const fast = (document.querySelector('input[name="stDit"]:checked') || {}).value !== "full";
-    const key = [L.key, $("stPrimary").value.trim(), fast, L.kind === "video" ? $("stH3Model").value + $("stH3Base").value : "",
-      (L.render_choice || {}).value || "", L.follow_ck || "", L.follow_look || "", L.follow_turbo || ""].join("|");
+    const key = studioLoadKey(L, fast);
     if (st.state === "ready" && S.st.loadedKey === key) {     // the same LoRA: the donor may change, then a render
       if ($("stDonor").value.trim() !== (st.donor || "")) await api("/api/studio/donor", {path: $("stDonor").value.trim()});
       // the Samples tab's steps and CFG (a model that follows it) apply without a reload: sent before each render
@@ -7449,33 +8861,117 @@ async function studioStart() {
       studioRender();
       return;
     }
+    // only the primary LoRA changed: it goes on the loaded model in seconds, not a model reload of minutes (#394).
+    // Not a video model (H3's engine switches an old LoRA off rather than taking it out) or Frankenstein mode
+    if (st.state === "ready" && !st.rendering && !st.worker_busy && !S.st.foreign && L.kind !== "video" &&
+        !st.frankenstein && !studioFrankAsked() && S.st.loadedKey === studioLoadKey(L, fast, st.primary || "")) {
+      if (await studioSwapPrimary(key, st.primary_seq || 0)) return;
+    }
+    if (st.state === "loading" || st.rendering || st.worker_busy) {   // never a new model under a render going
+      $("stStatus").textContent = "A model is loading or a render is going: Add to queue lines this one up behind " +
+        "it (or Cancel the one going, then Render).";
+      return;
+    }
     S.st.ready = false;
-    await api("/api/studio/load", {family: L.key, primary: $("stPrimary").value.trim(), donor: $("stDonor").value.trim(),
-      fast, turbo: $("stTurbo").checked, negative: $("stNeg").value.trim(),
-      h3_model: L.kind === "video" ? $("stH3Model").value : "", base: L.kind === "video" ? $("stH3Base").value : "",
-      canvas: studioCanvas()});
+    const lr = await api("/api/studio/load", studioLoadBody());
+    S.st.myLoad = lr.load_id || 0;                  // a later load the page didn't ask for (a queue job's) is seen
+    S.st.foreign = false;
     if (S.st.mix && S.st.mix.mode !== "off" || (S.st.dmix && S.st.dmix.on)) studioMixReset();
     S.st.loadedKey = key;
     S.st.pendingFirst = true;
     studioPoll();
-  } catch (e) { $("stStatus").textContent = e.message; }
+  } catch (e) { $("stStatus").textContent = e.message; S.st.upHold = S.st.upNow = S.st.upPrev = 0; }
 }
 
+// Another primary on the loaded model (the worker takes the old one out and wires the new one): true = done here (a
+// render follows, or the LoRA couldn't load and the old one is back on); false = no answer, so Render loads it fresh
+async function studioSwapPrimary(key, seq) {
+  const p = $("stPrimary").value.trim(), L = S.st.layout;
+  if (S.st.eq && S.st.eq.primary) studioEq("primary", false);
+  $("stStatus").textContent = "Loading the LoRA…";
+  const r = await api("/api/studio/primary", {path: p});
+  S.st.myLoad = r.load_id || S.st.myLoad;               // this tab's own change: another tab sees it as a new load
+  for (let i = 0; i < 600; i++) {                     // a LoRA file loads in seconds: two minutes is plenty
+    await new Promise((r) => setTimeout(r, 200));
+    const s = await api("/api/studio/status");
+    if ((s.primary_seq || 0) > seq) {
+      if (s.primary !== p) { $("stStatus").textContent = s.status || "Couldn't load that LoRA."; studioPoll(); return true; }
+      // the primary's epochs / LoRA mix went with it; the donor's epoch blend stays (as Unload primary)
+      S.st.mix = {mode: "off", epochs: [], rows: []};
+      document.querySelector('input[name="stMixMode"][value="off"]').checked = true;
+      $("stMixInfo").textContent = ""; studioMixLayout();
+      S.st.loadedKey = key; S.st.foreign = false;
+      if ($("stDonor").value.trim() !== (s.donor || "")) await api("/api/studio/donor", {path: $("stDonor").value.trim()});
+      if (L.follows_samples) await api("/api/studio/settings", {family: L.key, negative: $("stNeg").value.trim()});
+      studioPoll();
+      studioRender();
+      return true;
+    }
+    if (s.state !== "ready") break;
+  }
+  S.st.loadedKey = "";
+  return false;
+}
+
+// Studio's status poll. It always comes round again while the tab is open: a status request that failed, or an error
+// while drawing one, used to end it, and then a finished render never showed until something else polled (Cancel did)
 async function studioPoll() {
   clearTimeout(S.st.poll);
-  let st;
-  try { st = await api("/api/studio/status"); } catch (e) { return; }
+  let active = false;
+  try { active = await studioPollOnce(); }
+  catch (e) { console.error("[studio] status poll", e); }
+  if ($("tab-studio").classList.contains("active")) S.st.poll = setTimeout(studioPoll, active ? 400 : 2000);
+}
+async function studioPollOnce() {
+  const st = await api("/api/studio/status");
+  if (st.load_id && S.st.myLoad && st.load_id !== S.st.myLoad) S.st.foreign = true;
+  // your render waited for a queue job that had another LoRA loaded: load yours again and render it (once)
+  if (st.page_waiting && !S.st.reloading && st.state === "ready" && !st.rendering) {
+    S.st.reloading = true;
+    studioAdopt().then(studioStart).finally(() => { S.st.reloading = false; });
+  }
+  let qActive = false;
+  try { qActive = studioQueueDraw(await api("/api/studio/queue")); } catch (e) { /* an older server */ }
+  // Add to queue lines a render up behind something: with nothing rendering and no jobs waiting, Render is the button
+  const going = st.rendering || st.state === "loading" || st.worker_busy || !!(S.stq && S.stq.job);
+  $("stQAdd").disabled = !(going || (S.stq && S.stq.left));
+  $("stStart").disabled = going;                      // one at a time: Add to queue lines the next one up
+  // Continue, Loop back and Upscale work on the clip in the Tweaked pane: they wait for the render going now (a
+  // queued copy could find another clip there by its turn); a queued job upscales only by its Auto tick
+  for (const id of ["stContinue", "stLoopBack", "stUpGo", "stUpPrev", "stKeepBtn"]) {
+    $(id).disabled = going || (S.st.split === "base" && !S.st.noLora) || !!S.st.noTweak;
+  }
+  $("stStart").title = going ? "A model is loading or a render is going: Add to queue lines this one up behind it " +
+    "(or Cancel the one going)." : "";
   const wasReady = S.st.ready;
   S.st.ready = st.state === "ready";
   S.st.donor = !!st.donor;
   S.st.primaryBlocks = new Set(st.primary_blocks || []); S.st.donorBlocks = new Set(st.donor_blocks || []);
+  // no LoRA loaded: Studio renders the base model on its own (a zero adapter stands in for the primary)
+  const frank = S.st.ready && !!st.frankenstein;
+  S.st.frankOut = st.frank_out || "";
+  S.st.frankLoaded = frank;
+  if (S.st.frankSaving || st.frank_saving || st.frank_error) studioFrankMsg(st);
+  $("tab-studio").classList.toggle("frankenstein", frank);
+  if (frank && !$("stFrankOut").value) $("stFrankOut").value = S.st.frankOut || "";
+  if (frank && !S.st.frank) { $("stFrank").checked = true; studioFrankTick(); }   // found loaded (a page reload)
+  S.st.noPrimary = S.st.ready && !st.primary && !frank;
+  S.st.noLora = S.st.noPrimary && !st.donor;
+  $("tab-studio").classList.toggle("no-primary", S.st.noPrimary);
+  $("tab-studio").classList.toggle("no-lora", S.st.noLora);
   // a donor loaded (or unloaded) after the model: its rows and buttons show (or go) now, not at the next load
   const actKey = [S.st.ready, st.donor || "", (st.primary_blocks || []).length, (st.donor_blocks || []).length].join("|");
   if (wasReady && S.st.ready && actKey !== S.st.actKey) studioActivity();
   S.st.actKey = actKey;
+  if (String(st.up_room) !== String(S.st.upRoom)) { S.st.upRoom = st.up_room; studioUpSummary(); }
   // loaded with nothing to render yet: say what it waits for (a prompt), not that a preview is coming
   const waiting = st.state === "ready" && !st.rendering && !st.shown && !$("stPrompt").value.trim();
-  $("stStatus").textContent = (waiting ? "Loaded. Enter a prompt (include the LoRA's trigger word), then press Update." :
+  // another Studio tab (or window) loaded over this one's model or LoRA: Studio holds one at a time, so say so - this
+  // tab's model picker still shows its own setup, which Render loads again (#395)
+  const otherTab = S.st.foreign && st.load_by === "page" && !(S.stq && S.stq.job);
+  $("stStatus").textContent = otherTab ? "Another Studio tab or window loaded its own model or LoRA over this one's " +
+    "(Studio holds one at a time). Render here loads this tab's setup again." :
+    (waiting ? "Loaded. Enter a prompt (include the LoRA's trigger word), then press Render." :
     st.status || $("stStatus").textContent) +
     (st.status && /^(Loaded|Ready|Donor loaded)/.test(st.status) && studioEqNote(st) ? " " + studioEqNote(st) : "");
   $("stBadge").textContent = {loading: "Loading", ready: st.rendering ? "Rendering" : "Loaded", idle: ""}[st.state] || "";
@@ -7483,7 +8979,8 @@ async function studioPoll() {
   const p = st.progress;
   $("stBar").style.width = p && p[1] ? `${Math.round(100 * p[0] / p[1])}%` : st.rendering || st.state === "loading" ? "100%" : "0";
   $("stBar").parentElement.classList.toggle("indeterminate", !(p && p[1]) && (st.rendering || st.state === "loading"));
-  $("stStart").textContent = S.st.ready ? "Update" : "Start";
+  $("stStart").textContent = S.st.ready ? "Render" : "Start";
+  $("stCancel").disabled = !(st.rendering || st.pending);
   if (S.st.ready && !wasReady) {
     studioActivity();
     if (!$("stOut").value) S.st.autoOut = "";
@@ -7505,7 +9002,7 @@ async function studioPoll() {
     $("stBase").src = q("baseline");
     $("stBaseVid").style.display = kind === "video" && has ? "" : "none";
     $("stBase").style.display = kind === "video" && has ? "none" : "";
-    if (kind === "video" && has) { $("stBaseVid").poster = q("baseline"); $("stBaseVid").src = q("baseline_media"); }
+    if (kind === "video" && has) { $("stBaseVid").poster = q("baseline"); $("stBaseVid").src = clipLoopSrc(q("baseline_media")); }
   }
   if (st.early && st.early !== S.st.earlyShown) {        // H3 Show early: the unfinished look, until the clip lands
     S.st.earlyShown = st.early;
@@ -7516,8 +9013,11 @@ async function studioPoll() {
     S.st.shown = st.shown;
     const q = (w) => `/api/studio/image?which=${w}&gen=${st.shown}&t=${encodeURIComponent(TOKEN)}`;
     const keepBase = S.st.baseEarlyShown === st.shown;      // the Baseline already showed (and plays): left alone
-    if (!keepBase) $("stBase").src = q("baseline");
-    $("stTweak").src = q("tweaked");
+    const noBase = !!st.baseline_skipped;                   // its pane was hidden: no Baseline was rendered
+    const noTweak = !!st.tweaked_skipped;                   // its pane was hidden: no Tweaked render
+    S.st.noBase = noBase; S.st.noTweak = noTweak;
+    if (!keepBase && !noBase) $("stBase").src = q("baseline");
+    if (!noTweak) $("stTweak").src = q("tweaked");
     // a clip plays in its pane (the picture its poster); a song gets its player under the waveform
     const kind = S.st.layout && S.st.layout.kind;
     for (const [w, img, vid, aud] of [["baseline", "stBase", "stBaseVid", "stBaseAud"], ["tweaked", "stTweak", "stTweakVid", "stTweakAud"]]) {
@@ -7526,17 +9026,29 @@ async function studioPoll() {
       $(vid).style.display = kind === "video" && has ? "" : "none";
       $(aud).style.display = "none";
       $(img).style.display = kind === "video" && has ? "none" : "";
-      if (kind === "video" && has) { $(vid).poster = q(w); $(vid).src = q(w + "_media"); }
+      if (kind === "video" && has) { $(vid).poster = q(w); $(vid).src = clipLoopSrc(q(w + "_media")); }
       if (kind === "audio" && has) songLoad(w, q(w + "_media"), st.shown, st.act && st.act[w] ? q(w + "_act") : "");
     }
+    for (const [gone, side, img, vid] of [[noBase, "baseline", "stBase", "stBaseVid"], [noTweak, "tweaked", "stTweak", "stTweakVid"]])
+      if (gone) {
+        $(img).style.display = $(vid).style.display = "none";
+        $(img).removeAttribute("src"); $(vid).removeAttribute("src"); $(vid).load();
+        if (kind === "audio") songDrop(side);        // the player never plays the song before this one there
+      }
     studioMetrics();
     S.st.same = !!st.same;
     studioMapsAfterRender(S.st.same);
     studioDownloads(st, q);
     const ps = Number($("stPScale").value) || 1;
-    $("stBaseCap").textContent = (ps === 1 ? "Baseline (LoRA at default 1.0)" : `Baseline (LoRA at ${ps})`) +
+    $("stBaseCap").textContent = noBase ? "Baseline (not rendered: it was hidden - press Render to fill it)" :
+      (ps === 1 ? "Baseline (LoRA at default 1.0)" : `Baseline (LoRA at ${ps})`) +
       (st.donor ? " - the donor is not in the baseline" : "");
-    $("stTweakCap").textContent = "Tweaked (current sliders)" + (st.donor ? " - includes the donor" : "");
+    $("stTweakCap").textContent = noTweak ? "Tweaked (not rendered: it was hidden - press Render to fill it)" :
+      S.st.frankLoaded ? `The blend (${S.st.frankName}'s blocks at the sliders)` :
+      !st.primary && !st.donor ? "The base model (no LoRA)" :
+      "Tweaked (current sliders)" + (st.donor ? " - includes the donor" : "");
+    if (!st.primary && st.donor) $("stBaseCap").textContent = "Baseline: the base model (no primary LoRA)";
+    if (S.st.frankLoaded) $("stBaseCap").textContent = `Baseline: ${S.st.layout.name} as loaded`;
   }
   studioNoLoraPane(st);
   studioAceNotes(st.notes);
@@ -7555,24 +9067,32 @@ async function studioPoll() {
     $("stReport").href = `/api/studio/report?t=${encodeURIComponent(TOKEN)}`;
   }
   if (st.saved && st.saved.out !== S.st.savedShown) { S.st.savedShown = st.saved.out; studioSavedSay(st.saved); }
-  const active = st.state === "loading" || st.rendering || st.pending;
-  if ($("tab-studio").classList.contains("active")) S.st.poll = setTimeout(studioPoll, active ? 400 : 2000);
+  const said = st.out_said ? JSON.stringify(st.out_said) : "";      // Save every render's latest files
+  if (said && said !== S.st.outSaid) {
+    S.st.outSaid = said;
+    $("stDlMsg").textContent = st.out_said.error || `Saved: ${st.out_said.paths.join(" and ")}`;
+  }
+  return st.state === "loading" || st.rendering || !!st.pending || qActive;
 }
 
-// Download original / Download tweaked: the pair as rendered (a still's picture, a clip's mp4); songs have their
+// Save original / Save tweaked: the pair as rendered (a still's picture, a clip's mp4); songs have their
 // own Save in the song player
+function studioAutosaveShow() {          // Save every render: this model's own tick
+  $("stAutoSave").checked = !!(S.studioAutosave || {})[$("stFamily").value];
+}
+
 function studioDownloads(st, q) {
   const kind = S.st.layout && S.st.layout.kind, row = $("stDownloads");
   const on = kind !== "audio" && !!st.shown;
   row.style.display = on ? "" : "none";
   if (!on) return;
-  const lora = ($("stPrimary").value.trim().split(/[\\/]/).pop() || "render").replace(/\.safetensors$/i, "");
+  const lora = ($("stPrimary").value.trim().split(/[\\/]/).pop() || "base").replace(/\.safetensors$/i, "");
   const seed = String(seedOf("stSeed") === 0 && S.st.seedUsed ? S.st.seedUsed : ($("stSeed").value || "").trim());
   for (const [w, id, word] of [["baseline", "stDlBase", "original"], ["tweaked", "stDlTweak", "tweaked"]]) {
     const video = kind === "video" && st.media && st.media[w];
     const name = `${lora}_${word}${seed ? "_seed" + seed : ""}${video ? ".mp4" : ".png"}`;
-    $(id).href = q(video ? w + "_media" : w) + "&dl=" + encodeURIComponent(name);
-    $(id).setAttribute("download", name);
+    $(id).style.display = (w === "baseline" ? st.baseline_skipped : st.tweaked_skipped) ? "none" : "";
+    $(id).href = q(video ? w + "_media" : w) + "&dl=" + encodeURIComponent(name);     // another device's copy
   }
 }
 
@@ -7593,7 +9113,7 @@ function studioNoLoraPane(st) {
     $("stNolVid").style.display = kind === "video" && media ? "" : "none";
     $("stNolAud").style.display = "none";
     $("stNol").style.display = kind === "video" && media ? "none" : "";
-    if (kind === "video" && media) { $("stNolVid").poster = q("nolora"); $("stNolVid").src = q("nolora_media"); }
+    if (kind === "video" && media) { $("stNolVid").poster = q("nolora"); $("stNolVid").src = clipLoopSrc(q("nolora_media")); }
     if (kind === "audio" && media) songLoad("nolora", q("nolora_media"), st.nolora_gen);
   }
 }
@@ -7675,10 +9195,10 @@ function studioDock(open, remember = true) {
   if (!dock) {
     const btn = (id, text, title) => el("button", {class: "btn btn-sm", id, text, title});
     dock = el("div", {class: "st-dock", id: "stDock"},
-      el("div", {class: "st-dock-bar", id: "stDockBar"}, el("span", {class: "st-dock-title", text: "Preview"}),
+      el("div", {class: "st-dock-bar", id: "stDockBar"}, el("span", {class: "st-dock-title", text: "Output"}),
         btn("stDockPlay", "▶ Play together", "Play the clips or songs together"),
         btn("stDockPin", "", ""), btn("stDockFold", "▁", "Collapse to the title bar / open it again"),
-        btn("stDockClose", "✕", "Close - the preview goes back to its card")),
+        btn("stDockClose", "✕", "Close - the output goes back to its card")),
       el("div", {class: "st-dock-body", id: "stDockBody"}),
       el("div", {class: "st-dock-grip", id: "stDockGrip", title: "Drag to set how much room the panel takes"}));
     $("tab-studio").append(dock);                  // in the page first: its buttons are found by id below
@@ -7748,18 +9268,302 @@ function wireStudio() {
   new MutationObserver(studioDockPlay).observe($("stPlayBoth"), {attributes: true, attributeFilter: ["style"]});
   window.addEventListener("resize", debounce(() => { const d = $("stDock"); if (d && d.classList.contains("floating")) studioDockClamp(d); }, 150));
   $("stFamily").addEventListener("change", () => { studioFamily(); stRemember(); });
-  // the clip row: length / size / steps / speed LoRA / sound wait for Update, as Model and Base do
-  for (const id of ["stH3Len", "stH3W", "stH3H", "stH3Steps", "stH3Turbo", "stH3Sound", "stH3Boost"])
-    $(id).addEventListener("change", () => { studioH3Remember(); studioPending(); });
+  $("stFrank").addEventListener("change", studioFrankTick);
+  // Studio mode: LoRA | Frankenstein - the switch sets the (hidden) tick the mode follows
+  $("stModeSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-frank]");
+    if (!b) return;
+    $("stFrank").checked = b.dataset.frank === "1";
+    studioFrankTick();
+  });
+  // the clip row: length / size / steps / speed LoRA / sound wait for Render, as Model and Base do
+  for (const id of ["stH3Len", "stH3LenS", "stH3W", "stH3H", "stH3Steps", "stH3Turbo", "stH3Sound", "stH3Boost", "stH3Pieces", "stH3PieceS"])
+    $(id).addEventListener("change", () => { if (id.startsWith("stH3Len") || id === "stH3PieceS") studioLenOther(true); if (id === "stH3Pieces") studioLenOther(); studioH3Remember(); studioPending(); });
   $("stH3Early").addEventListener("change", studioH3Remember);
-  $("stH3Model").addEventListener("change", () => { studioH3Remember(); studioSlots(); $("stStart").textContent = "Update"; });
-  $("stH3Base").addEventListener("change", () => { studioH3Remember(); $("stStart").textContent = "Update"; });
+  // the swap buttons between a width and a height (pictures and clips): the two values change places, and each
+  // picker reports its change as if picked by hand
+  // Continue and Loop back: a new clip after the one in the Tweaked pane, on its own prompt, starting on its last
+  // frame (Loop back: and ending on its first). Its length is the seconds box on the frame grid (empty: the rendered clip's own length,
+  // sent as 0), sent with an ordinary render request
+  for (const id of ["stLoopPrompt", "stLoopS"]) $(id).addEventListener("change", studioH3Remember);
+  // Upscale: the fold's boxes are remembered and its heading follows them; they wait for Render only while After
+  // every render is on. Upscale this clip sends them with an ordinary render request, for the clip in the Tweaked pane
+  for (const id of ["stUpW", "stUpH", "stUpDen", "stUpSteps", "stUpSec", "stUpAuto", "stUpWhich", "stUpFirst", "stUpLast", "stUpGuide", "stUpGuideL", "stUpBias"])
+    $(id).addEventListener("change", () => {
+      const V = S.st.layout.video, u = studioUpscale(V);
+      if (id === "stUpW" && $(id).value.trim()) $(id).value = u.width;
+      if (id === "stUpH" && $(id).value.trim()) $(id).value = u.height;
+      if (id === "stUpDen") $(id).value = u.denoise;
+      if (id === "stUpSteps") $(id).value = u.steps;
+      if (id === "stUpBias") $(id).value = u.bias;
+      if (id === "stUpSec" && u.section) $(id).value = String(Math.round(u.section / V.clip.fps * 100) / 100);
+      if (id !== "stUpAuto" && id !== "stUpWhich") { $("stUpPreset").value = ""; $("stUpPresetDel").hidden = true; }   // no longer the preset's values
+      studioUpSummary(); studioH3Remember();
+      if (id === "stUpAuto" || $("stUpAuto").checked) studioPending();
+    });
+  for (const id of ["stH3W", "stH3H"]) $(id).addEventListener("change", studioUpSummary);
+  // Upscale's own video: its row (a path, Choose, Upload, Clear), its Size, Crop, and the From / to boxes and sliders
+  {
+    const input = el("input", {type: "text", class: "w-path", id: "stUpVideoPath", placeholder: "a video file (optional)"});
+    const set = (p) => studioUpVideoSet(String(p || "").trim());
+    input.addEventListener("change", () => set(input.value));
+    const up = uploadButton({kind: "path", key: "STUDIO_upvideo", accept: "video/*,.mp4,.mov,.m4v,.mkv,.webm,.avi"}, input, set);
+    $("stUpVideoSlot").append(el("div", {class: "field-row"}, input,
+      el("button", {class: "btn", type: "button", text: "Choose…", onclick: () => pick(input.value || S.imageFolder, false, set)}), up.btn,
+      el("button", {class: "btn", type: "button", text: "Clear", onclick: () => set("")})), up.status);
+    const changed = (thumbs) => { studioUpVideoDraw(thumbs); studioUpSummary(); studioH3Remember(); };
+    $("stUpVideoSize").addEventListener("change", () => {
+      const v = $("stUpVideoSize").value;
+      if (!v) return;
+      [$("stUpW").value, $("stUpH").value] = v.split("x");
+      changed();
+    });
+    $("stUpVideoCrop").addEventListener("click", () => {
+      const v = S.st.upVideo;
+      if (!v) return;
+      // the box starts in the To size's shape (the video's own, as near as the sizes allow); a corner changes its
+      // shape, and the To size follows it at the area it has now
+      const [W, H] = studioUpSize();
+      studioCrop(v.path, v.rect, (rect) => {
+        v.rect = rect;
+        [$("stUpW").value, $("stUpH").value] = studioUpVideoFit(rect[2] - rect[0], rect[3] - rect[1]);
+        changed();
+      }, null, {url: upVideoUrl(v.path, v.a, 1600), W, H, sw: v.info.width, sh: v.info.height, fit: studioUpVideoFit,
+                title: "Crop the video: drag the box to move it, a corner to change its size and shape"});
+    });
+    // From and to: the slider moves the number as it is dragged; the frame shown follows when it is let go
+    const ends = (k, val) => {
+      const v = S.st.upVideo;
+      if (!v) return;
+      const t = Math.max(0, Math.min(v.info.seconds, Number(val) || 0));
+      if (k === "a") v.a = Math.min(t, v.b); else v.b = Math.max(t, v.a);
+    };
+    for (const [k, box] of [["a", "stUpVideoA"], ["b", "stUpVideoB"]])
+      $(box).addEventListener("change", () => { ends(k, $(box).value); changed(true); });
+    // the strip: drag an end, drag the section, or click outside it to bring the nearer end there. The two pictures
+    // follow a moment behind the drag
+    const shots = debounce((k) => {
+      const v = S.st.upVideo;
+      if (!v) return;
+      if (k !== "b") $("stUpVideoAImg").src = upVideoUrl(v.path, v.a, 440);
+      if (k !== "a") $("stUpVideoBImg").src = upVideoUrl(v.path, v.b, 440);
+    }, 180);
+    $("stUpVideoFilm").addEventListener("pointerdown", (e) => {
+      const v = S.st.upVideo;
+      if (!v) return;
+      const film = $("stUpVideoFilm"), box = film.getBoundingClientRect(), len = v.info.seconds;
+      const tAt = (ev) => Math.max(0, Math.min(len, (ev.clientX - box.left) / box.width * len));
+      let end = e.target.dataset && e.target.dataset.end;
+      const inSel = e.target === $("stUpVideoSel");
+      if (!end && !inSel) end = Math.abs(tAt(e) - v.a) <= Math.abs(tAt(e) - v.b) ? "a" : "b";
+      e.preventDefault();
+      film.setPointerCapture(e.pointerId);
+      const t0 = tAt(e), a0 = v.a, b0 = v.b;
+      const move = (ev) => {
+        const t = tAt(ev);
+        if (end === "a") v.a = Math.min(t, v.b);
+        else if (end === "b") v.b = Math.max(t, v.a);
+        else { const w = b0 - a0, a = Math.max(0, Math.min(len - w, a0 + t - t0)); v.a = a; v.b = a + w; }
+        studioUpVideoDraw(); shots(end);
+      };
+      const up = () => { film.removeEventListener("pointermove", move); film.removeEventListener("pointerup", up);
+        film.removeEventListener("pointercancel", up); changed(true); };
+      film.addEventListener("pointermove", move); film.addEventListener("pointerup", up); film.addEventListener("pointercancel", up);
+      move(e);
+    });
+  }
+  $("stUpBox").addEventListener("toggle", studioH3Remember);
+  for (const [id, k] of [["stUp1", 1], ["stUp15", 1.5], ["stUp2", 2]])
+    $(id).addEventListener("click", () => {
+      [$("stUpW").value, $("stUpH").value] = studioUpSize(k);
+      studioUpSummary(); studioH3Remember();
+      if ($("stUpAuto").checked) studioPending();
+    });
+  // Presets: tested sets of the fold's values. The prompt, which clip and After every render are left alone
+  $("stUpPreset").addEventListener("change", async () => {
+    const v = $("stUpPreset").value;
+    $("stUpPresetDel").hidden = !v.startsWith("u:");
+    let p = UP_PRESETS[v];
+    if (v.startsWith("u:")) {
+      try { p = (await api("/api/studio/preset_load", {family: studioUpPresetKey(), name: v.slice(2)})).blocks; }
+      catch (e) { $("stStatus").textContent = e.message; return; }
+    }
+    if (!p) return;
+    $("stUpDen").value = p.den;                                // the size is yours: no preset sets it $("stUpSteps").value = p.steps; $("stUpSec").value = p.sec || ""; $("stUpBias").value = p.bias || 0;
+    $("stUpAdv").checked = !!p.adv; S.st.upLow = Number(p.low) || 0; $("stUpRangeRow").hidden = !p.adv;
+    $("stUpFirst").checked = p.first !== false; $("stUpLast").checked = p.last !== false;
+    for (const [id, g] of [["stUpGuide", p.guide], ["stUpGuideL", p.guideL]])                       // a preset of yours
+      if (g) $(id).value = ["full", "source"].includes(g) ? g : "light";
+    studioUpSummary(); studioH3Remember();
+    if ($("stUpAuto").checked) studioPending();
+  });
+  // Save preset…: the fold's values under a name of your own (a name box opens under the row, as Studio's block
+  // presets do). The size is not part of a preset
+  $("stUpPresetSave").addEventListener("click", () => {
+    const host = $("stUpPresetSaveRow");
+    if (host.childNodes.length) { host.innerHTML = ""; return; }
+    const name = el("input", {type: "text", class: "w-path", placeholder: "A name for these upscale settings"});
+    const msg = el("span", {class: "field-hint"});
+    const save = async (overwrite) => {
+      const u = studioUpscale(S.st.layout.video);
+      const data = {den: u.denoise, steps: u.steps, sec: $("stUpSec").value.trim(), bias: u.bias, adv: $("stUpAdv").checked,
+        low: u.low, first: u.first_guide, last: u.last_guide, guide: u.guide[0], guideL: u.guide[1]};
+      try {
+        const r = await api("/api/studio/preset_save", {family: studioUpPresetKey(), name: name.value, blocks: data, overwrite: !!overwrite});
+        if (r.exists) { msg.replaceChildren(document.createTextNode("That name is taken. "), el("button", {class: "btn btn-sm btn-danger", text: "Replace it", onclick: () => save(true)})); return; }
+        const kept = name.value.trim();
+        host.innerHTML = "";
+        await studioUpPresets("u:" + kept);
+        $("stStatus").textContent = "Upscale preset saved.";
+      } catch (e) { msg.textContent = e.message; }
+    };
+    host.append(el("div", {class: "field-row"}, el("span", {class: "field-label"}), name,
+      el("button", {class: "btn btn-primary", text: "Save", onclick: () => save(false)}),
+      el("button", {class: "btn", text: "Cancel", onclick: () => { host.innerHTML = ""; }}), msg));
+    name.focus();
+  });
+  $("stUpPresetDel").addEventListener("click", async () => {
+    const v = $("stUpPreset").value;
+    if (!v.startsWith("u:")) return;
+    try { await api("/api/studio/preset_delete", {family: studioUpPresetKey(), name: v.slice(2)}); }
+    catch (e) { $("stStatus").textContent = e.message; return; }
+    await studioUpPresets("");
+    $("stStatus").textContent = "Upscale preset deleted.";
+  });
+  // Advanced: the noise range bar. Dragging the section moves both ends, a handle moves one; the high end is Denoise
+  const upRange = () => { $("stUpPreset").value = ""; $("stUpPresetDel").hidden = true; studioUpSummary(); studioH3Remember(); if ($("stUpAuto").checked) studioPending(); };
+  $("stUpAdv").addEventListener("change", () => { $("stUpRangeRow").hidden = !$("stUpAdv").checked; upRange(); });
+  $("stUpRange").addEventListener("pointerdown", (e) => {
+    const bar = $("stUpRange"), box = bar.getBoundingClientRect(), u0 = studioUpscale(S.st.layout.video);
+    const end = e.target.dataset && e.target.dataset.end, inSel = e.target === $("stUpRangeSel");
+    if (!end && !inSel) return;
+    e.preventDefault();
+    bar.setPointerCapture(e.pointerId);
+    const x0 = e.clientX, r2 = (v) => Math.round(v * 100) / 100;
+    const move = (ev) => {
+      const d = (x0 - ev.clientX) / box.width;            // rightward is less noise
+      let lo = u0.low, hi = u0.denoise;
+      if (end === "lo") lo = Math.max(0, Math.min(hi - 0.02, lo + d));
+      else if (end === "hi") hi = Math.max(Math.max(0.05, lo + 0.02), Math.min(1, hi + d));
+      else { const w = hi - lo, a = Math.max(0, Math.min(1 - w, lo + d)); lo = a; hi = a + w; }
+      S.st.upLow = r2(lo);
+      $("stUpDen").value = r2(Math.max(0.05, hi));
+      studioUpSummary();
+    };
+    const up = () => { bar.removeEventListener("pointermove", move); bar.removeEventListener("pointerup", up);
+      bar.removeEventListener("pointercancel", up); upRange(); };
+    bar.addEventListener("pointermove", move); bar.addEventListener("pointerup", up); bar.addEventListener("pointercancel", up);
+  });
+  // Edit prompt: the upscale's own prompt. Ticking it opens the box, filled with the main Prompt when it is empty
+  const upPrompt = () => { studioUpSummary(); studioH3Remember(); if ($("stUpAuto").checked) studioPending(); };
+  $("stUpOwnPrompt").addEventListener("change", () => {
+    const on = $("stUpOwnPrompt").checked;
+    if (on && !$("stUpPrompt").value.trim()) $("stUpPrompt").value = $("stPrompt").value;
+    $("stUpPromptRow").hidden = $("stUpPromptCopy").hidden = !on;
+    upPrompt();
+  });
+  $("stUpPrompt").addEventListener("change", upPrompt);
+  $("stUpPromptCopy").addEventListener("click", () => { $("stUpPrompt").value = $("stPrompt").value; upPrompt(); });
+  // Preview: the middle of the clip (1 frame, or the shortest clip) with the fold's settings, sent like Upscale now
+  // Both go by way of Render's check (studioStart): a primary or donor LoRA changed since the clip was rendered is
+  // loaded first, then the clip already rendered is upscaled on it. The request is held until it has been sent
+  $("stUpPrev").addEventListener("click", () => {
+    S.st.upPrev = Number($("stUpPrevN").value) || 22; S.st.upNow = 0; S.st.upHold = 1;   // 22 or 39 frames
+    studioStart();
+  });
+  $("stUpGo").addEventListener("click", () => {
+    S.st.upNow = 1; S.st.upPrev = 0; S.st.upHold = 1;
+    studioStart();
+  });
+  for (const [id, loop] of [["stContinue", false], ["stLoopBack", true]])
+    $(id).addEventListener("click", async () => {
+      const V = S.st.layout.video, sec = Number($("stLoopS").value) || 0;
+      S.st.loopBack = {prompt: $("stLoopPrompt").value.trim(), frames: sec > 0 ? studioSnapFrames(V, sec) : 0, loop};
+      try { await studioRender(); } finally { S.st.loopBack = null; }
+    });
+  // the Aspect lists: the longer side stays, the other goes to the nearest size on offer for that shape; a portrait
+  // size stays portrait
+  for (const [a, w, h] of [["stAspect", "stW", "stH"], ["stH3Aspect", "stH3W", "stH3H"]])
+    $(a).addEventListener("change", () => {
+      const [x, y] = $(a).value.split(":").map(Number);
+      $(a).value = "";
+      if (!x || !y) return;
+      const W = Number($(w).value), H = Number($(h).value), long = Math.max(W, H), want = long * y / x;
+      const sizes = [...$(w).options].map((o) => Number(o.value)).filter((n) => n > 0);
+      const short = sizes.reduce((best, n) => (Math.abs(n - want) < Math.abs(best - want) ? n : best), sizes[0]);
+      $(w).value = String(H > W ? short : long); $(h).value = String(H > W ? long : short);
+      for (const id of [w, h]) $(id).dispatchEvent(new Event("change", {bubbles: true}));
+    });
+  for (const [b, w, h] of [["stSwap", "stW", "stH"], ["stH3Swap", "stH3W", "stH3H"]])
+    $(b).addEventListener("click", () => {
+      const a = $(w).value;
+      $(w).value = $(h).value; $(h).value = a;
+      for (const id of [w, h]) $(id).dispatchEvent(new Event("change", {bubbles: true}));
+    });
+  // the note beside the length follows the two seconds boxes as they are typed in (the box itself moves to the
+  // nearest length when it is left)
+  for (const id of ["stH3LenS", "stH3PieceS"]) $(id).addEventListener("input", () => studioLenOther());
+  $("stH3Model").addEventListener("change", () => { studioH3Remember(); studioSlots(); $("stStart").textContent = "Render"; });
+  $("stH3Base").addEventListener("change", () => { studioH3Remember(); $("stStart").textContent = "Render"; });
   playTogether($("stPlayBothBtn"), () => {
-    const v = S.st.layout?.kind === "video", ids = v ? ["stBaseVid", "stTweakVid"] : ["stBaseAud", "stTweakAud"];
+    const v = S.st.layout?.kind === "video";
+    const ids = (v ? ["stBaseVid", "stTweakVid"] : ["stBaseAud", "stTweakAud"])     // only the panes on screen
+      .filter((id) => !((S.st.split === "tweak" || S.st.noLora) && id.startsWith("stBase")) &&
+        !(S.st.split === "base" && !S.st.noLora && id.startsWith("stTweak")));
     if ($("stNolPane").style.display !== "none") ids.unshift(v ? "stNolVid" : "stNolAud");
     return ids;
   });
-  $("stStart").addEventListener("click", studioStart);
+  $("stStart").addEventListener("click", () => {
+    $("stStart").disabled = true;                     // one press is one render (the poll gives it back when it's done)
+    S.st.upHold = S.st.upNow = S.st.upPrev = 0; studioStart();
+  });
+  $("stQAdd").addEventListener("click", studioQueueAdd);
+  // the arrows between Baseline and Tweaked: ◀ hides the Baseline (Tweaked takes the width), ▶ hides Tweaked; the
+  // arrow left at the edge brings the other back
+  const split = (mode) => {
+    S.st.split = mode;
+    // a pane stepping aside stops playing (an unmuted clip would go on being heard unseen)
+    for (const id of mode === "tweak" ? ["stBaseVid", "stBaseAud"] : mode === "base" ? ["stTweakVid", "stTweakAud"] : [])
+      try { $(id).pause(); } catch (e) { /* nothing playing */ }
+    $("stPreview").classList.toggle("only-tweak", mode === "tweak");
+    $("stPreview").classList.toggle("only-base", mode === "base");
+    $("stSplitL").title = mode === "base" ? "Show Tweaked again, beside the Baseline" : "Hide the Baseline: Tweaked takes the whole width";
+    $("stSplitR").title = mode === "tweak" ? "Show the Baseline again, beside Tweaked" : "Hide Tweaked: the Baseline takes the whole width";
+    if (S.st.layout) studioMetrics();
+    if (mode !== "tweak" && S.st.noBase || mode !== "base" && S.st.noTweak)
+      $("stStatus").textContent = "Press Render to fill the pane that was hidden.";
+  };
+  // both panes each time the page opens: a pane hidden last time isn't remembered (it hid renders without a word)
+  try { localStorage.removeItem("fizgig_st_split"); } catch (e) { /* this browser keeps nothing */ }
+  split("both");
+  $("stSplitL").addEventListener("click", () => split(S.st.split === "base" ? "both" : "tweak"));
+  $("stSplitR").addEventListener("click", () => split(S.st.split === "tweak" ? "both" : "base"));
+  const stqOpen = (open) => {                         // the queue bar's list: open or closed, remembered here
+    $("stQBody").style.display = open ? "" : "none";
+    $("stQArrow").textContent = open ? "▾" : "▸";
+    $("stQHead").setAttribute("aria-expanded", open ? "true" : "false");
+    try { localStorage.setItem("fizgig_stq_open", open ? "1" : ""); } catch (e) { /* this browser keeps nothing */ }
+  };
+  let stqWas = false;
+  try { stqWas = localStorage.getItem("fizgig_stq_open") === "1"; } catch (e) { /* closed */ }
+  stqOpen(stqWas);
+  $("stQHead").addEventListener("click", () => stqOpen($("stQBody").style.display === "none"));
+  $("stQHead").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); stqOpen($("stQBody").style.display === "none"); }
+  });
+  $("stQPause").addEventListener("click", async () => {
+    const q = S.stq || {};
+    try { studioQueueDraw(await api(q.paused ? "/api/studio/queue/resume" : "/api/studio/queue/pause", {reason: "You paused it."})); studioPoll(); }
+    catch (e) { $("stQSay").textContent = e.message; }
+  });
+  $("stQClear").addEventListener("click", async () => { try { studioQueueDraw(await api("/api/studio/queue/clear", {})); } catch (e) { /* */ } });
+  const stqClose = () => $("stqModal").classList.remove("active");
+  $("stqResume").addEventListener("click", async () => {
+    stqClose();
+    try { studioQueueDraw(await api("/api/studio/queue/resume", {})); studioPoll(); } catch (e) { $("stQSay").textContent = e.message; }
+  });
+  $("stqKeep").addEventListener("click", stqClose);
+  $("stqLater").addEventListener("click", stqClose);
   wireStudioAce();
   S.st.eq = {primary: false, donor: false}; S.st.eqSaved = {};
   $("stEqP").addEventListener("click", () => studioEq("primary", !S.st.eq.primary));
@@ -7767,18 +9571,70 @@ function wireStudio() {
   wireStudioMetrics();
   wireStudioSetups();
   $("stEqD").addEventListener("click", () => studioEq("donor", !S.st.eq.donor));
+  $("stCancel").addEventListener("click", () => api("/api/studio/cancel", {}).then(studioPoll).catch(() => {}));
+  // Folder… beside a save box: the folder picker, keeping the file name in the box (or the usual one when it's empty)
+  const studioSaveFolder = (id, name) => {
+    const cur = $(id).value.trim();
+    const base = cur.split(/[\\/]/).pop() || "";
+    const file = base.trim() || name();
+    const dir = cur.slice(0, cur.length - base.length).replace(/[\\/]+$/, "");
+    pick(dir, true, (p) => {
+      $(id).value = p.replace(/[\\/]+$/, "") + (p.includes("\\") ? "\\" : "/") + file;
+      if (id === "stOut") stRemember();
+    });
+  };
+  const fileOf = (p) => (p || "").split(/[\\/]/).pop();
+  $("stOutPick").addEventListener("click", () => studioSaveFolder("stOut",
+    () => (fileOf($("stPrimary").value).replace(/\.safetensors$/i, "") || "lora") + "_repaired.safetensors"));
+  $("stFrankOutPick").addEventListener("click", () => studioSaveFolder("stFrankOut",
+    () => fileOf(S.st.frankOut) || ((S.st.layout || {}).name || "model").replace(/\s+/g, "_") + "_frankenstein.safetensors"));
+  $("stFrankExport").addEventListener("click", async () => {
+    // Frankenstein mode: the blend at the sliders as a new base model; a file already there needs a second press
+    if (!S.st.frankLoaded) { $("stStatus").textContent = "Press Render to load Frankenstein mode first: then the blend can be saved."; return; }
+    const out = $("stFrankOut").value.trim();
+    const again = S.st.frankOverwrite === out;
+    try {
+      const r = await api("/api/studio/frank_export", {out, state: studioState(), overwrite: again});
+      if (r.exists) { S.st.frankOverwrite = out; studioFrankMsg({frank_error: "That file is there already: press Save blend as a new base again to replace it."}); return; }
+      S.st.frankOverwrite = null;
+      S.st.frankSaving = true;                   // the card shows it at once; the poll takes over
+      studioFrankMsg({frank_saving: {done: 0, total: 0}});
+      studioPoll();
+    } catch (e) { studioFrankMsg({frank_error: e.message}); }
+  });
   $("stUnload").addEventListener("click", async () => { await api("/api/studio/reset", {}); S.st.ready = false; S.st.loadedKey = ""; studioPoll(); });
   $("stPrimaryPick").addEventListener("click", () => pick($("stPrimary").value || loraStart(), false, (p) => { $("stPrimary").value = p; stRemember(); }));
   $("stDonorPick").addEventListener("click", () => pick($("stDonor").value || $("stPrimary").value, false, (p) => { $("stDonor").value = p; stRemember();
     studioDmixOff();
     if (S.st.ready) api("/api/studio/donor", {path: p}).then(studioPoll).catch((e) => { $("stStatus").textContent = e.message; }); }));
+  // Unload primary: the zero adapter in its place, live (no model reload), as Unload donor does for the donor
+  $("stPrimaryUnload").addEventListener("click", async () => {
+    if (S.st.eq && S.st.eq.primary) studioEq("primary", false);
+    $("stPrimary").value = ""; stRemember();
+    // the primary's epochs / LoRA mix went with it; the donor's epoch blend stays
+    S.st.mix = {mode: "off", epochs: [], rows: []};
+    document.querySelector('input[name="stMixMode"][value="off"]').checked = true;
+    $("stMixInfo").textContent = ""; studioMixLayout();
+    if (!S.st.ready) return;
+    if (S.st.foreign) { S.st.loadedKey = ""; studioPending(); return; }   // another tab's model: Render loads this one's
+    try {
+      const r = await api("/api/studio/primary", {path: ""});
+      S.st.myLoad = r.load_id || S.st.myLoad;              // this tab's own change, not another tab's
+      S.st.foreign = false;
+      const fast = (document.querySelector('input[name="stDit"]:checked') || {}).value !== "full";
+      S.st.loadedKey = studioLoadKey(S.st.layout, fast);       // what's loaded now: Render needn't reload it
+      studioPoll(); studioPending();
+    } catch (e) { $("stStatus").textContent = e.message; }
+  });
   $("stDonorUnload").addEventListener("click", () => { $("stDonor").value = ""; stRemember(); studioDmixOff();
     if (S.st.ready) api("/api/studio/donor", {path: ""}).then(() => { studioPoll(); studioPending(); }); });
-  $("stRefPick").addEventListener("click", () => pick($("stRef").value || refStart(), false, (p) => { $("stRef").value = p; stRemember(); studioPending(); }));
+  $("stRefPick").addEventListener("click", () => pick($("stRef").value || stDir("ref") || refStart(), false,
+    (p) => { stDirKeep("ref", p); $("stRef").value = p; stRemember(); studioPending(); }));
   $("stRefClear").addEventListener("click", () => { $("stRef").value = ""; stRemember(); studioPending(); });
-  // ↻ New seed renders at once, as Update would (with any other change still waiting); typing a seed still waits
+  // ↻ New seed renders at once, as Render would (with any other change still waiting); typing a seed still waits
   $("stSeedNew").addEventListener("click", () => {
     $("stSeed").value = 1 + Math.floor(Math.random() * 99999); stRemember();
+    if (!$("stQAdd").disabled && $("stStart").disabled) return studioQueueAdd();   // a render going: queued behind it
     if (S.st.ready) studioStart();
   });
   for (const id of ["stSeed", "stRes", "stW", "stH", "stRefMp", "stRefStr", "stPScale", "stDScale"])
@@ -7840,7 +9696,52 @@ function capSettings() {
     threshold: $("capThreshold").value, leaveOut: $("capLeaveOut").value, underscores: $("capUnderscores").checked,
     extras: (S.capSaved || {}).extras || {}};
 }
-const saveCapSoon = debounce(() => { S.capSaved = capSettings(); api("/api/state", {captions: S.capSaved}).catch(() => {}); }, 600);
+// a queued caption job on show (the pill): its settings change here, in memory only, until Save to queue
+const saveCapSoon = debounce(() => { S.capSaved = capSettings(); if (!S.capViewing) api("/api/state", {captions: S.capSaved}).catch(() => {}); }, 600);
+// the Captions tab as it stands, for a queued caption job (shown again when the pill switches to it)
+const capUi = () => ({...capSettings(), addLine: $("capAddLine").checked});
+
+// the pill on a queued caption job: its folder and its Captions tab settings on show (your own are kept aside)
+async function capJobShow(item) {
+  const b = item.body || {};
+  const ui = b.ui || {model: b.model, task: b.task, tokens: b.max_tokens, threshold: b.threshold,
+    leaveOut: b.leave_out, underscores: b.underscores, overwrite: b.overwrite, addLine: b.add_line};
+  S.capViewing = true;
+  if ((item.image_folder || "") !== S.imageFolder) {
+    $("imageFolder").value = item.image_folder || ""; S.imageFolder = item.image_folder || "";
+    await loadTrigger(); lookForget();
+  }
+  S.capSaved = {...((S.draft || {}).cap || {}), ...ui};
+  await loadCaptionOptions();
+  $("capTrigger").value = b.trigger !== undefined ? b.trigger : (ui.trigger || "");
+  capAddLineSet(!!(ui.addLine !== undefined ? ui.addLine : b.add_line));
+  capSentShow();
+}
+
+// leaving a caption job: your own Captions tab settings back (the folder came back with your setup)
+async function capMineBack(mine) {
+  S.capViewing = false;
+  if (mine && mine.cap) S.capSaved = mine.cap;
+  await loadCaptionOptions();
+  if (mine && mine.addLine !== undefined) capAddLineSet(mine.addLine);
+}
+
+function capAddLineSet(on) {
+  if ($("capAddLine").checked === on) return;
+  $("capAddLine").checked = on;
+  $("capAddLine").dispatchEvent(new Event("change"));
+}
+
+// the Captions tab's buttons for the job on show: a queued caption job saves back to the queue, and captioning now
+// is for your own setup
+function capJobButtons() {
+  const c = S.ctx || {};
+  const job = c.kind === "capjob";
+  $("capQueue").textContent = job ? `Save to queue (job ${c.n || ""})`.replace(" )", ")") : "Add to queue";
+  $("capQueue").title = job ? "Keep these settings for the queued caption job; it keeps its place in the queue" :
+    "Caption this folder with these settings when the queue gets to it: before the run you queue after it, or after the run training now";
+  if (S._capJobShown !== (job ? c.id : "")) { S._capJobShown = job ? c.id : ""; pollCaptions(); }   // Caption All's state
+}
 // the chosen captioner's description (fizgig/captioners/registry.py), and whether it follows an instruction
 const capDesc = () => ((S.cap.opts && S.cap.opts.captioners) || []).find((c) => c.label === $("capModel").value);
 const qwenOn = () => !!(capDesc() || {}).instruction;
@@ -7922,6 +9823,13 @@ async function loadCaptionOptions() {
   $("capTaskHint").style.display = pictures && qwenOn() ? "" : "none";       // fillTasks ran while the row was hidden
   capKindRows();
   if (o.song_words) { $("capSongWords").placeholder = "e.g. " + o.song_words; $("capSongWords").value = saved.songWords || ""; }
+  // Add as another line: only for a model that can train several captions a picture (its Training tab's tick)
+  const lines = !!(S.fam && S.fam.multi_caption);
+  $("capAddLine").closest("label").style.display = lines ? "" : "none";
+  if (!lines && $("capAddLine").checked) {
+    $("capAddLine").checked = false;
+    $("capAddLine").dispatchEvent(new Event("change"));
+  }
 }
 
 // the rows the chosen captioner uses: a task menu when it has one (or follows an instruction), Max tokens for
@@ -8022,9 +9930,17 @@ function openInstr() {
   if (!t) return;
   $("capInstrBox").style.display = "";
   $("capInstr").value = t.instruction;
-  $("capInstrHint").textContent = `What Qwen3-VL is told for "${t.label}"` + (t.edited ? " (edited)" : " (as shipped)") +
-    ". Saved here. Auto-recaption uses it too when the Training tab's First try / Second try picks this task " +
-    "(by default Training caption first, then Exhaustive detail).";
+  // every captioner that follows instructions (Qwen3-VL, JoyCaption) is told the same text for a task: name the one
+  // picked. With extra options (JoyCaption) this is only the first part of what it's told - say so, and where the rest is
+  const d = capDesc() || {}, who = d.label || "The captioner";
+  const parts = (d.prompt_extras || []).length ?
+    `The main instruction for "${t.label}"` + (t.edited ? " (edited)" : " (as shipped)") + `: the start of what ${who} ` +
+    "is told. Your own sentences and the ticked options below are added after it; the \"It's told\" line under them " +
+    "shows the whole text." :
+    `What ${who} is told for "${t.label}"` + (t.edited ? " (edited)" : " (as shipped)") + ".";
+  $("capInstrHint").textContent = parts + " Saved here, for every captioner that follows instructions. Auto-recaption " +
+    "(always Qwen3-VL) uses it too when the Training tab's First try / Second try picks this task (by default " +
+    "Training caption first, then Exhaustive detail).";
   $("capInstrStatus").textContent = "";
 }
 
@@ -8035,6 +9951,7 @@ async function saveInstr(text) {
   await loadCaptionOptions();
   $("capTask").value = keep;
   openInstr();
+  capSentShow();                                   // the "It's told" line follows the saved text
   $("capInstrStatus").textContent = "Saved.";
 }
 
@@ -8050,7 +9967,10 @@ function capJobBody(extra = {}) {
     max_tokens: Number($("capTokens").value) || 120,
     threshold: Number($("capThreshold").value) || 0.35, leave_out: $("capLeaveOut").value,
     underscores: $("capUnderscores").checked,
-    trigger: $("capTrigger").value, overwrite: $("capOverwrite").checked, ...extra};
+    // Add as another line greys Overwrite out: a static or song caption then writes only the files without one
+    trigger: $("capTrigger").value, overwrite: $("capOverwrite").checked && !$("capAddLine").checked,
+    add_line: $("capAddLine").checked,
+    ...extra};
 }
 
 async function capRun(path, body) {
@@ -8062,26 +9982,34 @@ async function capRun(path, body) {
   } catch (e) { $("capStatus").textContent = e.message; }
 }
 
+// a caption file as the caption boxes give it back: \n line breaks (a file written on Windows has \r\n) and no empty
+// lines. Otherwise a card never matched its own file, and the live fill-in took the caption for one you had edited
+const capNormalise = (items) => {
+  for (const i of items) if (typeof i.caption === "string")
+    i.caption = i.caption.split(/\r?\n|\r/).filter((t) => t.trim()).join("\n");
+};
+
 // while captioning runs: the captions written so far fill in every few seconds - never over one you're editing
 async function captionsLive() {
   if (!S.imageFolder || !document.querySelector("#tab-captions.active")) return;
   const r = await api(`/api/captions?folder=${encodeURIComponent(capFolder())}&ext=${encodeURIComponent(capExt())}&family=${encodeURIComponent(S.family || "")}`)
     .catch(() => null);
   if (!r || !r.items) return;
+  capNormalise(r.items);
   const now = new Map(r.items.map((i) => [i.path, i]));
   for (const it of S.cap.items) {
     const n = now.get(it.path);
     if (!n || (n.caption ?? "") === (it.caption ?? "")) continue;
-    const ta = it._ta, untouched = !ta || (document.activeElement !== ta && ta.value === (it.caption ?? ""));
+    const ta = it._ta, untouched = !ta || (!ta.contains(document.activeElement) && ta.value === (it.caption ?? ""));
     if (!untouched) continue;
     const pic = S.lb.list[S.lb.at], big = $("lightboxCapText");
     if (pic && pic.cap && pic.cap.ta === ta && $("lightbox").style.display !== "none" &&
-        document.activeElement !== big && big.value === (it.caption ?? "")) {
-      big.value = n.caption ?? "";
+        !big.contains(document.activeElement) && big.value === (it.caption ?? "")) {
+      big.value = n.caption ?? "";                 // the line editor fits its lines itself
       $("lightboxCapNote").textContent = "Re-captioned";
     }
     it.caption = n.caption;
-    if (ta) ta.value = n.caption ?? "";
+    if (ta) { ta.value = n.caption ?? ""; if (ta.tagName === "TEXTAREA") fitText(ta); }
   }
 }
 
@@ -8090,16 +10018,20 @@ async function pollCaptions() {
   let st;
   try { st = await api("/api/captions/status"); } catch (e) { return; }
   const busy = ["loading", "running", "translating"].includes(st.state);
+  if (busy) S.cap.queuedNote = "";           // the queued job (or another) has started: its own progress shows
   const pct = st.total ? (100 * st.done) / st.total : 0;
   $("capBar").style.width = (busy ? pct : 0).toFixed(1) + "%";
   $("capStatus").textContent = {
-    idle: "No model loaded.", loaded: `${st.model} is loaded, ready.`,
-    loading: `Loading ${st.model}… (the first time it downloads)`,
+    idle: S.cap.queuedNote || "No model loaded.", loaded: `${st.model} is loaded, ready.`,
+    loading: st.phase === "downloading" ? `Downloading ${st.model}… (the first time only). Stop cancels it.`
+      : `Loading ${st.model} into memory… Stop cancels it.`,
     running: `Captioning ${st.done} of ${st.total}` + (st.fail ? ` · ${st.fail} failed` : ""),
     translating: st.total ? `Translating ${st.done} of ${st.total}` : "Loading the translator…",
   }[st.state] || st.state;
-  $("capAll").disabled = busy; $("capStatic").disabled = busy; $("capTranslate").disabled = busy;
-  $("capStop").disabled = !busy; $("capUnload").disabled = busy || !st.loaded;
+  const job = ctxKind() === "capjob";             // a queued caption job on show: Save to queue, not caption now
+  $("capAll").disabled = busy || job; $("capStatic").disabled = busy || job; $("capTranslate").disabled = busy;
+  // Unload while it is still loading too: it ends the load and frees what it took (#366)
+  $("capStop").disabled = !busy; $("capUnload").disabled = (busy && st.state !== "loading") || !st.loaded;
   const log = $("capLog");
   const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
   log.textContent = st.log.join("\n");
@@ -8135,6 +10067,7 @@ async function loadCaptions() {
   const ext = $("captionExt").value.trim() || ".txt";
   const r = await api(`/api/captions?folder=${encodeURIComponent(capFolder())}` +
     `&ext=${encodeURIComponent(ext)}&family=${encodeURIComponent(S.family || "")}`);
+  capNormalise(r.items);
   S.cap.items = r.items;                      // the pictures, then the largest detail crops (it.crop: their folder)
   renderCaptions();
 }
@@ -8159,15 +10092,23 @@ function renderCaptions() {
   const pages = Math.max(1, Math.ceil(items.length / CAP_PAGE));
   S.cap.page = Math.min(S.cap.page, pages - 1);
   const missing = all.filter((i) => i.caption === null).length;
+  // Add text's Every line choice: only where some caption has several lines
+  const multi = all.filter((i) => capLines(i.caption) > 1).length;
+  $("frEachLineRow").hidden = !multi;
+  if (!multi) $("frEachLine").checked = false;
+  capLinesWarn();
   $("captionsSummary").textContent = `${all.length} files${missing ? `, ${missing} without a caption` : ""}` +
     (q ? ` · ${items.length} match` : "") + (pages > 1 ? ` · page ${S.cap.page + 1} of ${pages}` : "");
   $("capPrev").disabled = S.cap.page === 0; $("capNext").disabled = S.cap.page >= pages - 1;
   host.classList.toggle("captions-as-table", $("capView").value === "table");
-  if ($("capView").value === "table") { host.append(captionsTable(items.slice(S.cap.page * CAP_PAGE, (S.cap.page + 1) * CAP_PAGE), ext)); return; }
+  if ($("capView").value === "table") {
+    host.append(captionsTable(items.slice(S.cap.page * CAP_PAGE, (S.cap.page + 1) * CAP_PAGE), ext));
+    fitTexts(host);
+    return;
+  }
   for (const it of items.slice(S.cap.page * CAP_PAGE, (S.cap.page + 1) * CAP_PAGE)) {
     const src = `/api/media?path=${encodeURIComponent(it.path)}&t=${encodeURIComponent(TOKEN)}`;
-    const ta = el("textarea", {rows: 4});
-    ta.value = it.caption ?? "";
+    const ta = captionLines(it.caption ?? "");
     it._ta = ta;                                 // for the live refresh while captioning runs
     const status = el("span", {class: "field-hint"});
     const saveCap = async () => {
@@ -8181,11 +10122,16 @@ function renderCaptions() {
     const trainsPictures = !S.fam || !S.fam.media || S.fam.media.includes("photo") || kind === "mp4";
     const recapRun = async (say = (t) => { status.textContent = t; }) => {
       say("Re-captioning…");
-      const r = await capRun("/api/captions/ai", capJobBody({only: [it.path], overwrite: true}));
+      // a file of several captions, with the Training tab's Several captions per picture ticked: Re-caption writes
+      // line 1 and keeps the others (or adds a line, when ticked). Not ticked, the file is one caption: replaced whole
+      const r = await capRun("/api/captions/ai", capJobBody({only: [it.path], overwrite: true,
+        add_line: $("capAddLine").checked, first_line: capMulti() && capLines(ta.value) > 1}));
       if (r && r.error) say(r.error);
     };
     const recap = isAudio || !trainsPictures ? null : el("button", {class: "btn btn-sm", text: "Re-caption",
-      title: "Write this file's caption again with the model and task above", onclick: () => recapRun()});
+      title: capMulti() && capLines(it.caption) > 1 ? "Write this file's first caption again with the model and " +
+        "task above (its other lines stay; with Add as another line ticked, it adds one more line instead)" :
+        "Write this file's caption again with the model and task above", onclick: () => recapRun()});
     // a clip with its sound (not Gizmo's _mute): Whisper its speech onto the caption, "... saying "words""
     const speechRun = kind === "mp4" && !/_mute$/i.test(it.name.replace(/\.[^.]+$/, "")) ? async (say = (t) => { status.textContent = t; }) => {
       say("Transcribing… (the first time downloads Whisper, ~300 MB)");
@@ -8228,6 +10174,87 @@ function renderCaptions() {
       el("div", {class: "field-row"}, save, recap, speech, maskBtn, remove, status)));
     host.append(card);
   }
+  fitTexts(host);
+}
+
+// a caption file a line at a time, every other line shaded and numbered once there are two (the Samples tab's prompt
+// box): several captions per picture read at a glance. Enter starts a new line, Backspace at a line's start joins it to
+// the one above. .value is the whole file, so Save, Re-caption, the big view and the live refresh use it as they did
+// the plain box; a "change" on any line (or a new / joined line) reaches listeners on the editor itself.
+// Empty lines aren't shown or kept (training skips them). Join lines, shown with two or more, makes the caption one line,
+// its lines joined with spaces: for a caption that was only wrapped, not several captions.
+function captionLines(text, extra = "") {
+  const list = el("div", {class: "prompt-lines caption-lines" + (extra ? " " + extra : "")});
+  const boxes = () => [...list.querySelectorAll("textarea")];
+  const join = el("button", {type: "button", class: "cap-join", text: "Join lines",
+    title: "Make this one caption: its lines joined with spaces (for a caption that was only wrapped over several " +
+      "lines, not several captions). Save keeps it."});
+  const renumber = () => {
+    list.querySelectorAll(".prompt-num").forEach((n, i) => { n.textContent = i + 1; });
+    list.classList.toggle("several", boxes().length > 1);
+    list.append(join);                         // always last, after the lines
+  };
+  const changed = () => list.dispatchEvent(new Event("change"));
+  join.addEventListener("click", () => {
+    list.value = boxes().map((b) => b.value.trim()).filter(Boolean).join(" ");
+    changed();
+  });
+  function line(t, after) {
+    const box = el("textarea", {rows: 1, class: "fit-text", spellcheck: "false", "aria-label": "Caption line"});
+    box.value = t;
+    const item = el("div", {class: "prompt-line"}, el("span", {class: "prompt-num"}), box);
+    box.addEventListener("input", () => fitText(box));
+    box.addEventListener("keydown", (e) => {
+      const at = box.selectionStart, flat = at === box.selectionEnd;
+      if (e.key === "Enter" && !e.isComposing && !e.ctrlKey && !e.metaKey) {   // the rest of the line: the next line
+        // (Ctrl+Enter is the big view's Save)
+        e.preventDefault();
+        const rest = box.value.slice(box.selectionEnd);
+        box.value = box.value.slice(0, at); fitText(box);
+        const next = line(rest, item);
+        renumber(); fitText(next); next.setSelectionRange(0, 0); next.focus(); changed();
+      } else if (e.key === "Backspace" && flat && at === 0 && item.previousElementSibling) {
+        e.preventDefault();                                 // joined to the line above, the caret at the join
+        const up = item.previousElementSibling.querySelector("textarea"), join = up.value.length;
+        up.value += box.value; item.remove();
+        renumber(); fitText(up); up.focus(); up.setSelectionRange(join, join); changed();
+      }
+    });
+    if (after) after.after(item); else list.append(item);
+    return box;
+  }
+  Object.defineProperty(list, "value", {
+    get: () => boxes().map((b) => b.value).filter((t) => t.trim()).join("\n"),     // empty lines dropped
+    set: (v) => {
+      list.replaceChildren();
+      const lines = String(v ?? "").split(/\r?\n/).filter((t) => t.trim());
+      for (const t of lines.length ? lines : [""]) line(t);
+      renumber();
+      requestAnimationFrame(() => boxes().forEach((b) => fitText(b)));
+    }});
+  list.value = text;
+  return list;
+}
+
+// a caption file's non-blank lines: more than one = several captions (the Training tab's Several captions per picture)
+const capLines = (text) => String(text || "").split(/\r?\n/).filter((l) => l.trim()).length;
+// the Training tab's Several captions per picture, ticked for this model: a file's lines are captions of their own
+const capMulti = () => !!(S.fam && S.fam.multi_caption && S.values && S.values.MULTI_CAPTION);
+
+// what Caption All is about to do to files that already hold several lines: Overwrite replaces each whole file; Add as
+// another line adds one to files that already have a caption (a second run of the same model adds a near-duplicate)
+function capLinesWarn() {
+  const items = (S.cap && S.cap.items) || [];
+  const multi = items.filter((i) => capLines(i.caption) > 1).length;
+  const had = items.filter((i) => capLines(i.caption) >= 1).length;
+  const add = $("capAddLine").checked, over = $("capOverwrite").checked;
+  const w = $("capLinesWarn");
+  w.textContent = add && had ? `${had} file${had === 1 ? " already has" : "s already have"} a caption: each gets ` +
+      "one more line (captioning again with the same model adds a near-copy)." :
+    !add && over && multi && S.fam && S.fam.multi_caption ? `${multi} file${multi === 1 ? " has" : "s have"} more ` +
+      "than one line: Overwrite replaces all of a file's lines with one caption. Tick Add as another line to keep " +
+      "them." : "";
+  w.hidden = !w.textContent;
 }
 
 // the table view: one row a file, sorted by a click on a column's head (again: the other way)
@@ -8245,8 +10272,7 @@ function captionsTable(items, ext) {
     text: c.label + (ts.key === c.key ? (ts.dir > 0 ? " ▲" : " ▼") : ""), title: "Sort by this column",
     onclick: () => { S.cap.tsort = {key: c.key, dir: ts.key === c.key ? -ts.dir : 1}; S.cap.page = 0; renderCaptions(); }})));
   const rows = items.map((it) => {
-    const ta = el("textarea", {rows: 2, class: "cap-cell-text"});
-    ta.value = it.caption ?? "";
+    const ta = captionLines(it.caption ?? "", "cap-cell-text");
     it._ta = ta;                                 // the live refresh while captioning runs fills it too
     const words = el("td", {class: "cap-num", text: String(capWords(it))});
     ta.addEventListener("change", async () => {  // saved when you leave the box, as typed
@@ -8270,7 +10296,8 @@ async function addText(apply) {
   const host = $("frChanges");
   try {
     const r = await api("/api/captions/add", {family: S.family, folder: capFolder(), start: $("frStart").value,
-      end: $("frEnd").value, trigger: $("capTrigger").value, apply, ext: capExt()});
+      end: $("frEnd").value, trigger: $("capTrigger").value, apply, ext: capExt(),
+      each_line: $("frEachLine").checked});
     host.innerHTML = "";
     $("frStatus").textContent = r.changes.length ? (apply ? `Added to ${r.changes.length} captions.` :
       `${r.changes.length} captions would change:`) : "Every caption already has that.";
@@ -8327,11 +10354,22 @@ function wireCaptions() {
     CAP_PAGE = Number($("capPerPage").value) || 12; S.cap.page = 0; renderCaptions(); saveCapSoon(); });
   $("capTask").addEventListener("change", onCapTask);
   $("capConcept").addEventListener("input", saveCapSoon);
+  // Add as another line: not remembered (left on, a later Caption All would add lines nobody asked for); while it's
+  // on, Overwrite has no say
+  $("capAddLine").addEventListener("change", () => {
+    const on = $("capAddLine").checked;
+    $("capOverwrite").disabled = on;
+    $("capOverwrite").closest("label").style.opacity = on ? "0.5" : "";
+    $("capAddLineNote").hidden = !on;
+    capLinesWarn();
+  });
+  $("capOverwrite").addEventListener("change", capLinesWarn);
   for (const id of ["capTrigger", "capTokens", "capOverwrite", "capSongWords", "capSkipCjk", "capThreshold", "capLeaveOut",
                     "capUnderscores"])
     $(id).addEventListener("change", saveCapSoon);
   // a trigger word typed here fills auto-recaption's on the Training tab (an empty one leaves it alone)
   $("capTrigger").addEventListener("input", () => {
+    if (S.capViewing) return;            // a queued caption job's word: kept with it (Save to queue), not the folder's
     S.trigger = $("capTrigger").value.trim().replace(/,+$/, "").trim();
     S.values.CAPTION_TRIGGER_WORD = S.trigger;
     syncInputs(["CAPTION_TRIGGER_WORD"]);
@@ -8357,6 +10395,17 @@ function wireCaptions() {
   $("capInstrSave").addEventListener("click", () => saveInstr($("capInstr").value));
   $("capInstrReset").addEventListener("click", () => saveInstr(""));
   $("capAll").addEventListener("click", () => capRun("/api/captions/ai", capJobBody()));
+  $("capQueue").addEventListener("click", async () => {      // this caption job, in the queue (to-do #14)
+    const c = S.ctx || {}, job = c.kind === "capjob";       // a queued caption job on show: saved back in its place
+    const r = await capRun("/api/queue/captions", capJobBody({ui: capUi(), ...(job ? {id: c.id} : {})}));
+    if (r && r.ok) {      // kept as the idle line (the status check would wipe it) until the next caption job or check
+      if (job) c.lora = r.item.lora;
+      S.cap.queuedNote = job ? `Saved to queue: ${r.item.lora}. It keeps its place.` :
+        `Queued: ${r.item.lora}. It runs when the queue gets to it; queue the run after it.`;
+      $("capStatus").textContent = S.cap.queuedNote;
+      pollRun();
+    }
+  });
   $("capStatic").addEventListener("click", async () => {
     const r = await capRun("/api/captions/static", capJobBody());
     if (r && !r.error) { $("capStatus").textContent = `${r.written} written, ${r.skipped} kept.`; loadCaptions(); }
@@ -8640,7 +10689,7 @@ function rmShow(img, vid, it) {
   $(vid).style.display = clip ? "" : "none";
   $(img).style.display = clip ? "none" : "";
   if (!it) { $(img).removeAttribute("src"); $(vid).removeAttribute("src"); return; }
-  if (clip) { $(vid).poster = rmMedia(it); if ($(vid).dataset.src !== rmMedia(it, true)) { $(vid).dataset.src = rmMedia(it, true); $(vid).src = rmMedia(it, true); } }
+  if (clip) { $(vid).poster = rmMedia(it); if ($(vid).dataset.src !== rmMedia(it, true)) { $(vid).dataset.src = rmMedia(it, true); $(vid).src = clipLoopSrc(rmMedia(it, true)); } }
   else $(img).src = rmMedia(it);
 }
 function rmShowLeft(it, caption) {
@@ -8885,6 +10934,34 @@ function rmWire() {
 // Play together / Pause together: one button for the panes' players (ids() names the ones in use). Play starts
 // them from the top unless they were paused together (then they carry on, still in step); the label follows the
 // players, so pausing one by its own controls turns the button back to Play.
+// Repeat / Ping-pong for the Studio and RefMod Toolkit clip panes (one choice, kept in this browser). Ping-pong
+// plays a file the server makes from the clip (forward then backward: &pp=1), looped like any other.
+const CLIP_LOOP_KEY = "fizgig_clip_loop", CLIP_LOOP_VIDS = ["stBaseVid", "stTweakVid", "stNolVid", "rmTweakVid", "rmBaseVid"];
+function clipLoopMode() {
+  try { return localStorage.getItem(CLIP_LOOP_KEY) === "pingpong" ? "pingpong" : "repeat"; } catch (e) { return "repeat"; }
+}
+function clipLoopSrc(url) {
+  const bare = url.replace(/&pp=1/g, "");
+  return clipLoopMode() === "pingpong" ? bare + "&pp=1" : bare;
+}
+function clipLoopInit() {
+  const sels = [...document.querySelectorAll(".clip-loop-mode")];
+  for (const s of sels) {
+    s.value = clipLoopMode();
+    s.addEventListener("change", () => {
+      try { localStorage.setItem(CLIP_LOOP_KEY, s.value); } catch (e) { /* the choice lasts for this page only */ }
+      for (const o of sels) o.value = clipLoopMode();
+      for (const id of CLIP_LOOP_VIDS) {              // the clips on show swap to the other file, playing on if they were
+        const v = $(id), src = v && v.getAttribute("src");
+        if (!src || clipLoopSrc(src) === src) continue;
+        const playing = !v.paused;
+        v.src = clipLoopSrc(src);
+        if (playing) v.play().catch(() => {});
+      }
+    });
+  }
+}
+
 function playTogether(btn, ids) {
   const media = () => ids().map((id) => $(id)).filter((m) => m && m.getAttribute("src"));
   const label = () => { btn.textContent = media().some((m) => !m.paused) ? "⏸ Pause together" : "▶ Play together"; };
@@ -8901,8 +10978,21 @@ function playTogether(btn, ids) {
 }
 
 // ---- file picker -------------------------------------------------------------------------------------------
-let pickDone = null, pickDir = false;
+let pickDone = null, pickDir = false, nativePickOff = false;
+// On the machine running Fizgig, with Preferences' "Use this computer's own Open window" on (off by default on
+// Windows, #387): the computer's own Open / folder window. Cancel there = nothing; no window to be had (no tkinter,
+// no screen, another computer, an error) = Fizgig's own picker below.
 async function pick(start, dirOnly, done) {
+  if (!nativePickOff && !pageIsElsewhere() && String((S.set || {}).native_file_window) === "1") {
+    try {
+      // [fork] start can be a list of candidates (loraStart): each its own path=, as browse() sends them
+      const r = await api(`/api/native_pick?dir=${dirOnly ? 1 : 0}&` +
+        [].concat(start || "").map((p) => "path=" + encodeURIComponent(p)).join("&"));
+      if (r && r.path) { done(r.path); return; }
+      if (r && r.cancelled) return;
+      nativePickOff = true;                                         // unavailable: don't ask again this session
+    } catch (e) { /* fall back */ }
+  }
   pickDone = done; pickDir = dirOnly;
   $("pickerTitle").textContent = dirOnly ? "Choose a folder" : "Choose a file";
   $("pickerChoose").style.display = dirOnly ? "" : "none";
@@ -9766,12 +11856,15 @@ function tabsMenu(open) {
 
 function showTab(name) {
   if (name !== "prep" && S.me && S.me.dirty) meSave();      // leaving Image Prep saves the mask being edited
+  if (name !== activeTab()) ctxOnTab();                     // the job on show finished: the view moves on now
   // each tab keeps its own scroll place: back on Training, the loss chart is where you left it (the tabs share one
   // scrolling pane; a phone scrolls the page itself). Read before anything below scrolls (the tab button's
   // scrollIntoView can move a phone's page)
   const pane = document.querySelector(".notebook-pane"), was = document.querySelector(".tab-panel.active");
   S.tabScroll = S.tabScroll || {};
   if (was && was.id !== "tab-" + name) S.tabScroll[was.id] = [pane ? pane.scrollTop : 0, window.scrollY];
+  if (was && was.id === "tab-studio" && name !== "studio" && S.stq && S.stq.left && !S.stq.paused)
+    api("/api/studio/queue/pause", {reason: "You left Studio."}).catch(() => {});   // the job rendering now finishes
   const tb = document.querySelector(`.tab-item[data-tab="${name}"] span`);
   if (tb) $("tabsToggleName").textContent = tb.textContent;
   tabsMenu(false);
@@ -9902,6 +11995,45 @@ const PODLOCAL_SORT = {
   za: (a, b) => b.name.localeCompare(a.name, undefined, {numeric: true, sensitivity: "base"}),
   big: (a, b) => (b.bytes || 0) - (a.bytes || 0),
   many: (a, b) => (b.pictures + b.clips + b.songs) - (a.pictures + a.clips + a.songs)};
+
+// ---- Start tab, on a pod: download a training folder from a link (web/pod_dataset.py, to-do #13, #308) ----------
+const podFetchGB = (b) => b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : (b / 1e6).toFixed(0) + " MB";
+function podFetchShow(s) {
+  const run = s.state === "running";
+  $("podFetchGo").style.display = run ? "none" : "";
+  $("podFetchStop").style.display = run ? "" : "none";
+  $("podFetchUse").style.display = s.state === "done" ? "" : "none";
+  const left = s.seconds_left ? `, about ${Math.max(1, Math.round(s.seconds_left / 60))} min left` : "";
+  $("podFetchStatus").textContent =
+    run ? `Downloading into ${s.folder}: ${podFetchGB(s.bytes)}` + (s.total ? ` of ${podFetchGB(s.total)}` : "") +
+          (s.speed ? `, ${podFetchGB(s.speed)}/s` : "") + left + "." :
+    s.state === "done" ? `Downloaded: ${s.folder} (${podFetchGB(s.bytes)}).` :
+    s.state === "failed" || s.state === "stopped" ? s.message : "";
+}
+async function podFetchPoll() {
+  let s;
+  try { s = await api("/api/pod/dataset"); } catch (e) { return; }
+  podFetchShow(s);
+  if (s.state === "running") setTimeout(podFetchPoll, 2000);
+}
+function podFetchInit() {
+  if (!S.onPod || S._podFetchOn) return;
+  S._podFetchOn = true;
+  $("podFetchCard").style.display = "";
+  $("podFetchGo").onclick = async () => {
+    $("podFetchStatus").textContent = "Checking the link and the disk…";
+    const r = await api("/api/pod/dataset/fetch", {link: $("podFetchLink").value, name: $("podFetchName").value})
+      .catch((e) => ({error: e.message}));
+    if (r.error) { $("podFetchStatus").textContent = r.error; return; }
+    podFetchShow(r); podFetchPoll();
+  };
+  $("podFetchStop").onclick = async () => podFetchShow(await api("/api/pod/dataset/stop", {}));
+  $("podFetchUse").onclick = async () => {
+    const s = await api("/api/pod/dataset");
+    $("imageFolder").value = s.folder; $("imageFolder").dispatchEvent(new Event("change"));
+  };
+  podFetchPoll();                          // a download already going (the page reloaded)
+}
 
 async function podLocalInit() {
   const api_ = appBridge();
@@ -10149,9 +12281,54 @@ function uploadButton(r, input, set) {
 }
 
 let wired = false;
+// ---- caption boxes sized to their caption (class fit-text): the whole caption shows, no scrolling, up to 40% of the
+// window (the big view's: half); typing grows one past its height, and a box dragged taller stays as dragged.
+// On a wide window the big view's box sits beside the picture at full height (CSS), so it isn't sized here.
+const LB_SIDE = "(min-width: 1100px) and (min-aspect-ratio: 5/4)";
+function fitText(ta, grow) {
+  if (!ta || !ta.isConnected || !ta.offsetParent) return;
+  if (grow && ta.scrollHeight <= ta.clientHeight) return;
+  // a caption line grows to all its text: the caption around it scrolls instead (.caption-lines, the big view's too)
+  const max = ta.closest(".caption-lines") ? Infinity : Math.round(innerHeight * 0.4);
+  const border = ta.offsetHeight - ta.clientHeight;
+  ta.style.height = "";
+  ta.style.height = Math.min(Math.max(ta.scrollHeight + border, ta.offsetHeight), max) + "px";
+}
+const fitTexts = (host) => requestAnimationFrame(() => host.querySelectorAll("textarea.fit-text").forEach((t) => fitText(t)));
+document.addEventListener("input", (e) => { if (e.target.matches && e.target.matches("textarea.fit-text")) fitText(e.target, true); });
+matchMedia(LB_SIDE).addEventListener("change", () => fitTexts($("lightboxCapText")));
+
 // ---- the picture viewer: any preview or Captions picture, big, with the others in its list a step away --------
 const LIGHTBOX_PICS = ".gallery-item > img, .caption-card > img";      // (Repair Studio's panes are gallery items)
-S.lb = {list: [], at: 0};
+S.lb = {list: [], at: 0, z: {s: 1, x: 0, y: 0}};
+// zoom: scroll zooms about the cursor (fit .. 4x the picture's own pixels), drag pans, double-click goes fit <-> 1:1.
+// The zoom stays as ← → steps, so Studio's Baseline and Tweaked compare on the same spot; a new open starts at fit
+function lbFit() {                                    // screen px per picture px at fit (object-fit: contain)
+  const img = $("lightboxImg");
+  if (!img.naturalWidth || !img.clientWidth) return 1;
+  return Math.min(img.clientWidth / img.naturalWidth, img.clientHeight / img.naturalHeight);
+}
+function lbApply() {
+  const img = $("lightboxImg"), z = S.lb.z;
+  const w = img.clientWidth, h = img.clientHeight;   // the picture's area stays covered: no drifting off into black
+  z.x = Math.min(0, Math.max(w - w * z.s, z.x));
+  z.y = Math.min(0, Math.max(h - h * z.s, z.y));
+  img.style.transform = z.s === 1 ? "" : `translate(${z.x}px, ${z.y}px) scale(${z.s})`;
+  $("lightbox").classList.toggle("zoomed", z.s > 1);
+  const pct = Math.round(z.s * lbFit() * 100);
+  $("lightboxZoom").style.display = z.s > 1 ? "" : "none";
+  $("lightboxZoom").textContent = `${pct}% of the picture's pixels`;
+}
+function lbZoomTo(s, cx, cy) {                        // cx, cy: the screen point that stays put
+  const img = $("lightboxImg"), z = S.lb.z, r = img.getBoundingClientRect();
+  const fit = lbFit(), max = Math.max(4 / fit, 2);
+  s = Math.min(max, Math.max(1, s));
+  const bx = r.left - z.x, by = r.top - z.y;          // the untransformed corner
+  const ux = (cx - bx - z.x) / z.s, uy = (cy - by - z.y) / z.s;
+  z.x = cx - bx - ux * s; z.y = cy - by - uy * s; z.s = s;
+  lbApply();
+}
+function lbReset() { S.lb.z = {s: 1, x: 0, y: 0}; lbApply(); }
 // the caption shown under a Captions picture: an edit goes back to its card and is saved before the view moves on
 async function lightboxCapFlush() {
   const pic = S.lb.list[S.lb.at], cap = pic && pic.cap;
@@ -10167,6 +12344,7 @@ async function lightboxStep(i) {
 function lightboxShow(i) {
   const pic = S.lb.list[i];
   if (!pic) return;
+  if ($("lightbox").style.display === "none") lbReset();   // a fresh open starts at fit; a step keeps the zoom
   S.lb.at = i;
   $("lightboxCap").style.display = pic.cap ? "" : "none";
   $("lightbox").classList.toggle("with-cap", !!pic.cap);
@@ -10183,9 +12361,11 @@ function lightboxShow(i) {
   $("lightboxPrev").style.visibility = i > 0 ? "" : "hidden";
   $("lightboxNext").style.visibility = i < S.lb.list.length - 1 ? "" : "hidden";
   $("lightbox").style.display = "";
+  if (pic.cap) fitTexts($("lightboxCapText"));     // its lines, now the view is on screen
 }
 async function lightboxClose() {
   if (!(await lightboxCapFlush())) return;
+  lbReset();
   $("lightbox").style.display = "none"; $("lightboxImg").src = "";
 }
 // a tile's thumbnail (/api/thumb, small and squashed) opens big as the picture itself (/api/media), as the Start tab's
@@ -10222,6 +12402,10 @@ document.addEventListener("load", (e) => {
 }, true);
 
 function wireLightbox() {
+  // the big view's caption: the cards' line editor (a line at a time, empty lines dropped, Join lines)
+  const lines = captionLines("", "lightbox-lines");
+  lines.id = "lightboxCapText";
+  $("lightboxCapText").replaceWith(lines);
   document.addEventListener("click", (e) => {
     const img = e.target.closest && e.target.closest(LIGHTBOX_PICS);
     if (!img) return;
@@ -10238,7 +12422,39 @@ function wireLightbox() {
     });
     lightboxShow(imgs.indexOf(img));
   });
-  $("lightbox").addEventListener("click", (e) => { if (e.target.id === "lightbox" || e.target.id === "lightboxImg") lightboxClose(); });
+  // a click on the picture closes it at fit; zoomed, the picture is for moving around (a drag never closes it)
+  $("lightbox").addEventListener("click", (e) => {
+    if (e.target.id === "lightboxImg" && (S.lb.z.s > 1 || S.lb.dragged)) { S.lb.dragged = false; return; }
+    if (e.target.id === "lightbox" || e.target.id === "lightboxImg") lightboxClose();
+  });
+  const lbImg = $("lightboxImg");
+  lbImg.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    lbZoomTo(S.lb.z.s * Math.pow(1.0015, -e.deltaY), e.clientX, e.clientY);
+  }, {passive: false});
+  lbImg.addEventListener("dblclick", (e) => {
+    e.preventDefault();
+    const one = 1 / lbFit();                         // 1:1 pixels (or 2x when the picture is smaller than the screen)
+    lbZoomTo(S.lb.z.s > 1.01 ? 1 : Math.max(one, 2), e.clientX, e.clientY);
+  });
+  lbImg.addEventListener("pointerdown", (e) => {
+    if (S.lb.z.s <= 1 || e.button !== 0) return;
+    e.preventDefault();
+    const z = S.lb.z, x0 = e.clientX, y0 = e.clientY, sx = z.x, sy = z.y;
+    S.lb.dragged = false;
+    lbImg.setPointerCapture(e.pointerId);
+    $("lightbox").classList.add("panning");
+    const move = (m) => {
+      if (Math.abs(m.clientX - x0) + Math.abs(m.clientY - y0) > 3) S.lb.dragged = true;
+      z.x = sx + m.clientX - x0; z.y = sy + m.clientY - y0; lbApply();
+    };
+    const up = () => {
+      lbImg.removeEventListener("pointermove", move); lbImg.removeEventListener("pointerup", up);
+      lbImg.removeEventListener("pointercancel", up); $("lightbox").classList.remove("panning");
+    };
+    lbImg.addEventListener("pointermove", move); lbImg.addEventListener("pointerup", up); lbImg.addEventListener("pointercancel", up);
+  });
+  lbImg.addEventListener("load", () => { if ($("lightbox").style.display !== "none") lbApply(); });  // a step: re-clamp
   $("lightboxClose").addEventListener("click", lightboxClose);
   $("lightboxPrev").addEventListener("click", () => lightboxStep(S.lb.at - 1));
   $("lightboxNext").addEventListener("click", () => lightboxStep(S.lb.at + 1));
@@ -10258,7 +12474,7 @@ function wireLightbox() {
     const pic = S.lb.list[S.lb.at];
     if (!pic || !pic.cap || !pic.cap.speech || !(await lightboxCapFlush())) return;
     const text = await pic.cap.speech((t) => { $("lightboxCapNote").textContent = t; });
-    if (text && S.lb.list[S.lb.at] === pic) $("lightboxCapText").value = text;
+    if (text && S.lb.list[S.lb.at] === pic) $("lightboxCapText").value = text;     // the editor fits its lines
   });
   $("lightboxCapRemove").addEventListener("click", async () => {
     const pic = S.lb.list[S.lb.at];
@@ -10270,7 +12486,7 @@ function wireLightbox() {
   });
   document.addEventListener("keydown", (e) => {
     if ($("lightbox").style.display === "none") return;
-    const typing = e.target === $("lightboxCapText");
+    const typing = $("lightboxCapText").contains(e.target);
     if (typing && e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $("lightboxCapSave").click(); }
     else if (e.key === "Escape") lightboxClose();
     else if (typing) return;                     // the arrows move the cursor in the caption
@@ -10316,6 +12532,7 @@ function wire() {
   window.addEventListener("focus", catchUp);
   wireLightbox();
   wireStudio();
+  clipLoopInit();                      // the clip panes' Repeat / Ping-pong (Studio and RefMod Toolkit)
   wirePrep();
   $("presetSave").addEventListener("click", presetSaveOpen);
   $("btnTrainMaps").addEventListener("click", async () => {      // the same view as Runs & outputs, for the run going now
@@ -10347,7 +12564,7 @@ function wire() {
   const setFolder = () => {
     const was = S.imageFolder;
     S.imageFolder = folder.value.trim(); loadTrigger(); refreshStateSoon(); saveStateSoon();
-    if (S.imageFolder !== was) lookForget();
+    if (S.imageFolder !== was) { lookForget(); folderNameFollow(was); }
   };
   folder.addEventListener("change", setFolder);
   $("uploadFiles").addEventListener("change", (e) => { uploadFiles([...e.target.files]); e.target.value = ""; });
@@ -10422,6 +12639,10 @@ function wire() {
     if (S.outputsOpen) loadOutputs();
   });
   $("runsReload").addEventListener("click", loadRuns);
+  purgeLabel();                                                 // the button keeps pace with the days box
+  $("purgeDays").addEventListener("input", () => { purgeLabel(); purgeHide(); });
+  for (const t of ["purgeData", "purgePaused"]) $(t).addEventListener("change", purgeHide);
+  $("purgeBtn").addEventListener("click", purgePreview);
   $("datasetsReload").addEventListener("click", loadDatasets);
   $("aboutBtn").addEventListener("click", async () => {
     $("aboutModal").classList.add("active");
@@ -10457,12 +12678,68 @@ function wire() {
   $("btnStart").addEventListener("click", () => start("/api/start"));
   $("galleryRun").addEventListener("change", () => { S.galleryRun = $("galleryRun").value; loadGallery(); });
   $("likBtn").addEventListener("click", likenessPicker);
+  // the pill can be dragged anywhere on a wide window (kept in this browser; a double-click puts it back). A press
+  // that didn't move it opens its list. A narrow window or a phone keeps it where it is
+  {
+    const pill = $("jobPill"), KEY = "fizgig.pill", wide = () => window.innerWidth > 900;
+    const place = (x, y) => {
+      const b = pill.getBoundingClientRect();
+      pill.style.left = Math.max(4, Math.min(window.innerWidth - b.width - 4, x)) + "px";
+      pill.style.top = Math.max(4, Math.min(window.innerHeight - b.height - 4, y)) + "px";
+      pill.style.right = "auto";
+    };
+    const home = () => { pill.style.left = pill.style.top = pill.style.right = ""; };
+    const saved = () => { try { return JSON.parse(localStorage.getItem(KEY) || "null"); } catch (e) { return null; } };
+    S.pillPlace = () => { const at = saved(); if (at && wide() && pill.style.display !== "none") place(at[0], at[1]); };
+    window.addEventListener("resize", () => S.pillPlace());
+    let drag = null;
+    const grab = (e) => {
+      if (!wide() || e.button) return;
+      const b = pill.getBoundingClientRect();
+      drag = {x: e.clientX, y: e.clientY, l: b.left, t: b.top, moved: false};
+      e.currentTarget.setPointerCapture(e.pointerId);
+    };
+    const move = (e) => {
+      if (!drag) return;
+      const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+      if (!drag.moved && Math.hypot(dx, dy) < 5) return;
+      if (!drag.moved) { drag.moved = true; pill.classList.add("dragging"); jobPillMenu(false); }
+      place(drag.l + dx, drag.t + dy);
+    };
+    const drop = () => {
+      if (drag && drag.moved) {
+        const b = pill.getBoundingClientRect();
+        try { localStorage.setItem(KEY, JSON.stringify([Math.round(b.left), Math.round(b.top)])); } catch (e) { /* private window */ }
+        S.pillDragged = true;                       // the click that ends a drag opens nothing
+      }
+      pill.classList.remove("dragging");
+      drag = null;
+    };
+    for (const part of [$("jobPillText"), $("jobPillGrip")]) {     // the grip is the handle; the text drags too
+      part.addEventListener("pointerdown", grab);
+      part.addEventListener("pointermove", move);
+      part.addEventListener("pointerup", drop);
+      part.addEventListener("pointercancel", drop);
+      part.addEventListener("dblclick", () => {
+        try { localStorage.removeItem(KEY); } catch (e) { /* private window */ }
+        home(); jobPillMenu(false);
+      });
+    }
+    $("jobPillGrip").addEventListener("pointerup", () => { S.pillDragged = false; });   // no click follows a grip drag
+  }
+  $("jobPillText").addEventListener("click", () => {
+    if (S.pillDragged) { S.pillDragged = false; return; }
+    jobPillMenu($("jobPillMenu").hidden);
+  });
+  $("jobPillShade").addEventListener("click", () => jobPillMenu(false));
+  $("startupLater").addEventListener("click", () => $("startupModal").classList.remove("active"));
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") jobPillMenu(false); });
   $("styBtn").addEventListener("click", async () => {       // the Style score on or off for the shown run's folder
     const dir = S.lik && S.lik.dir;
     if (!dir) return;
-    try { await api("/api/style", {dir, dataset: S.imageFolder || "", on: !(S.sty && S.sty.on)}); }
+    try { await api("/api/style", {dir, run: S.styRun || "", dataset: S.galDataset || "", on: !(S.sty && S.sty.on)}); }
     catch (e) { $("styStatus").textContent = e.message; return; }
-    styleShow(dir, []);
+    styleShow(dir, [], S.styRun);
   });
   // Gizmo is a window on the Fizgig computer: offered only to a page open there (not a phone, not a pod)
   const gizmoHere = !!(S.uploadRoot && S.uploadRoot.local && !S.onPod);
@@ -10513,10 +12790,21 @@ function wire() {
         const q = (S.run && S.run.web_queue && S.run.web_queue.items) || [], live = S.run.running || S.run.state === "starting";
         const before = r.position > 1 ? (q[r.position - 2] || {}).lora : live ? S.run.lora : "";
         const eta = r.position === 1 && live && S.run.progress && S.run.progress.eta;
+        // added: the form stays your own setup, Add to queue with it, so the next run is a folder and a name away
+        // (#386: it used to become the queued run, and only the pill led back to queue another)
+        // position 0: nothing was training, so the server started it straight away
         showProblems([], ed ? `Saved: queued run ${r.position} has these settings now.` :
-          `Added to the queue as number ${r.position}` + (before ? `: it starts after ${before}` + (eta ? ` (about ${eta})` : "") :
-          ": it starts as soon as nothing else is training") + ".");
-        queueEditing(null);
+          (r.position ? `Added to the queue as number ${r.position}` + (before ? `: it starts after ${before}` +
+            (eta ? ` (about ${eta})` : "") : ": it starts as soon as nothing else is training") + ". " +
+            "To change this one, use the pill or Edit in the queue. " : "Nothing else was training, so it has started. ") +
+          "To queue another, pick its training folder and name, then Add to queue again.");
+        await pollRun();
+        const queued = ((S.run.web_queue || {}).items || []).some((i) => i.id === r.id);
+        if (ed && queued) {                                   // saved: still that queued run, as it now is
+          queueEditing({...ed, n: r.position || ed.n});
+          $("queueEditText").replaceChildren(el("b", {text: `Saved: queued run ${r.position || ed.n}`}),
+            el("span", {text: (ed.lora ? `: ${ed.lora}. ` : ". ") + "Change more and Save to queue again, or leave with the pill."}));
+        } else if (ed) queueEditing(null);                    // it started meanwhile: it is the run now
       } else {
         showProblems(r.problems || (r.error ? [r.error] : []));
         if (ed) $("queueEditText").replaceChildren(el("b", {text: `Not saved: `}),   // the bar is where you pressed it
@@ -10529,7 +12817,14 @@ function wire() {
     }
   });
   $("queueEditSave").addEventListener("click", () => $("btnQueue").click());
-  $("btnQueueCancel").addEventListener("click", () => { queueEditing(null); $("runStatus").textContent = "Edit cancelled: the queued run is as it was."; });
+  $("btnQueueCancel").addEventListener("click", async () => {
+    // the queued run stays as it was, and the form goes back to your own setup (#386: Cancel edit used to stay on
+    // the queued run, its bar still up)
+    const c = S.ctx || {};
+    if (c.kind === "queue") await ctxSwitch({kind: "draft"});
+    else queueEditing(null);
+    $("runStatus").textContent = "Edit cancelled: the queued run is as it was, and the form is your own setup again.";
+  });
   $("webQueueStart").addEventListener("click", () => api("/api/queue/start", {}).then(pollRun)
     .catch((e) => { $("runStatus").textContent = e.message; }));
   $("webQueueHold").addEventListener("click", () => api("/api/queue/hold", {}).then(pollRun));
@@ -10557,13 +12852,20 @@ function wire() {
   $("btnStop").addEventListener("click", () => {
     if (!STOP_CONFIRM.timer) {
       const b = $("btnStop");
+      const held = b.dataset.idle === "Stop paused run";
       b.textContent = "Confirm stop";
-      b.title = "Click again within 30 s to stop the run now (it won't save a restore point; Pause does)";
+      b.title = held ? "Click again within 30 s to end the pause, so the queue can start. Its saves stay: Continue " +
+                       "on its card in Runs & outputs carries it on later"
+                     : "Click again within 30 s to stop the run now (it won't save a restore point; Pause does)";
       STOP_CONFIRM.timer = setTimeout(stopConfirmReset, 30000);
       return;
     }
     stopConfirmReset();
-    start("/api/stop");
+    // its own request, never start()'s: start() ignores a press while another of its requests is still out, and a
+    // Start, Pause or Resume that hadn't answered left Stop doing nothing
+    $("btnStop").textContent = "Stopping…";
+    api("/api/stop", {}).then((r) => { if (!r.ok) showProblems(["Nothing was stopped: the server has no run going."]); })
+      .catch((e) => showProblems([`Stop didn't reach the server: ${e.message}`])).finally(pollRun);
   });
   $("btnResume").addEventListener("click", resumeClick);
   $("btnMove").addEventListener("click", () => { if (S.moveOpen) { S.moveOpen = false; pollRun(); } else moveOpen(); });

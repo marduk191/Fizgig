@@ -81,16 +81,52 @@ def with_prior(loss, prior, base, se_base, mw, *weights):
     return loss + float(prior.weight) * weighted_loss(se_base, *weights, (1.0 - mw).clamp_min(0.0))
 
 
+def release_memory():
+    """Free what was just dropped, now: a garbage collection, then the card's cache back. A model is often a reference
+    cycle (transformers' modules), so dropping it frees nothing until Python's collector happens to run - Flux 3's
+    Qwen3-VL-4B text encoder kept 6.8 GB on the card through a whole run (bf16 couldn't even load on a 16 GB card)."""
+    import gc
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except ImportError:
+        pass
+
+
 class FamilyDriver:
     """Subclass per family. `description` is the family's FamilyDescription."""
 
     description = None
+
+    def __init_subclass__(cls, **kw):
+        """Every driver's unload_text_encoder frees what it dropped before it returns (release_memory), whoever calls
+        it - caching, previews, loss watch, the workbench."""
+        super().__init_subclass__(**kw)
+        fn = cls.__dict__.get("unload_text_encoder")
+        if fn is None or getattr(fn, "_releases", False):
+            return
+
+        def unload_text_encoder(self, te, *a, _fn=fn, **k):
+            out = _fn(self, te, *a, **k)
+            release_memory()
+            return out
+        unload_text_encoder.__doc__ = fn.__doc__
+        unload_text_encoder._releases = True
+        cls.unload_text_encoder = unload_text_encoder
 
     # ---- models ---------------------------------------------------------------------------------
     def load_dit(self, path: str, device):
         """The diffusion transformer in bf16, frozen, ready for LoRA wrapping (gradient checkpointing available).
         INT8 / NF4 are applied afterwards by families/quant.py to the block map's Linears; the driver only loads."""
         raise NotImplementedError
+
+    def precision_problem(self, precision: str, dit_path: str) -> str:
+        """Why this DiT file can't load at `precision` ("" = it can), for a precision only some files support
+        (MiniMax H3's int8 needs a pruned file, not the full unpruned one, #357). Start refuses an
+        explicit pick (launch.precision_problems); Auto leaves it out (quant.plan with dit_path)."""
+        return ""
 
     def dit_gb(self, path: str) -> float:
         """The DiT as load_dit loads it, in GB, for sizing precision and RAM: the file's size. A driver that
@@ -232,6 +268,12 @@ class FamilyDriver:
         family that keeps its own cache layout (H3's hidden_states + audio rows) maps its keys here."""
         return {k[len("cond__"):]: v.to(device) for k, v in batch.items() if k.startswith("cond__")}
 
+    def save_text_cache(self, item, cond: dict) -> None:
+        """A caption re-encoded mid-run (a Problem Images edit, auto-recaption) written to the item's text cache, in
+        the layout batch_cond reads. Default: the shared `cond__` file. A family with its own layout (H3) writes that."""
+        from fizgig.families import cache
+        cache.save_cond(self.description, item, cond)
+
     # ---- edit training (optional) -----------------------------------------------------------------
     supports_references = False       # reference ("before") images: pair datasets and edit previews
 
@@ -284,6 +326,13 @@ class FamilyDriver:
         return out
 
     # ---- prompt-pair sliders (optional) ------------------------------------------------------------
+    def set_preview_keyframes(self, vae, paths: dict) -> None:
+        """The Samples tab's First / Last frame ({"first": path, "last": path}) for a family that declares
+        preview_keyframes: its clip previews start / end on them, encoded through `vae` at each preview's size."""
+        import logging
+        logging.getLogger(__name__).warning("[sample] %s previews take no first / last frame - ignored",
+                                            self.description.display_name)
+
     def slider_setup(self, group) -> None:
         """A slider run's data is known (an image-pair group, or a prompt slider's practice bank)."""
 

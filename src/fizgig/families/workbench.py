@@ -108,6 +108,9 @@ def _blend(a, b, t, mode):
     return (d * target).to(a.dtype)
 
 
+SWAP_PARK_FREE_GB = 8.0    # a block-swapped DiT parks for the text encoder / decode under this much free VRAM (#377)
+
+
 def _free_vram_gb():
     try:
         from fizgig.families.quant import free_vram_gb
@@ -169,6 +172,42 @@ class WorkbenchEngine:
         self._source_cache = {}
         self.reference_path = None
         self._reference_cache = {}
+        # Frankenstein mode (families/frankenstein.py): another base DiT blended into this one block by block, the
+        # primary sliders its weights (0 = this model, 1 = the other); None = off
+        self.frank = None
+
+    # ---- Frankenstein mode ------------------------------------------------------------------------------------------
+    def frankenstein(self, other_path, other_lora=None):
+        """Blend another base DiT into the loaded one, block by block (a fresh session: call after load_primary(""))."""
+        from fizgig.families.frankenstein import DiTBlend
+        if self.pipeline is None or self.dit is None:
+            raise RuntimeError("Pipeline not loaded; call ensure_pipeline() first.")
+        ring = getattr(self.dit, "_h2d_offloader", None)
+        if getattr(self, "swapped", 0) and getattr(ring, "kind", "") != "int8":
+            # block swap is fine when it's H3's int8 streaming ring: a swapped block blends in its RAM master
+            # (DiTBlend._swap_home); any other swap moves the weights in ways the blend doesn't follow
+            raise ValueError("Frankenstein mode can't blend this model's swapped blocks (it needs int8 block "
+                             "streaming, or no block swap). Set Preferences' inference block swap to Auto or 0.")
+        self.frank = DiTBlend(self.dit, self.block_groups(), other_path, other_lora=other_lora, log=logger.info,
+                              own_path=getattr(self, "dit_path", None))   # read back, not held: ~42 GB less RAM
+        self.primary_block_ids = sorted(self.frank.items)
+        self._invalidate_baseline_cache()
+        self._invalidate_activation_cache()
+
+    def frank_export(self, out_path, state=None, progress=None):
+        """The blend (at the state's sliders, or as it is now) as a new base file in the loaded model's format."""
+        if self.frank is None:
+            raise ValueError("Frankenstein mode isn't on.")
+        if state is not None:
+            self.frank.set(self.frank_weights(state))
+        if not any(w > 0 for w in self.frank.weights().values()):
+            raise ValueError("Nothing is blended: move a block slider above 0 first.")
+        return self.frank.export(self.dit_path, out_path, log=logger.info, progress=progress)
+
+    def frank_weights(self, state):
+        """The blend weights a slider state asks for: each block's primary slider, 0..1 (off = 0)."""
+        return {b: (min(1.0, max(0.0, float(bs.primary_strength))) if bs.primary_enabled else 0.0)
+                for b, bs in state.blocks.items()}
 
     # ---- the block map ------------------------------------------------------------------------------
     def block_groups(self):
@@ -199,6 +238,7 @@ class WorkbenchEngine:
         speed LoRA: never under the block sliders, never in a save."""
         if self.pipeline is not None:
             return
+        self.dit_path = dit_path                     # Frankenstein mode exports the blend in this file's format
         self.checkpoint_sampling = preview_sampling
         self.speed_on_checkpoint = bool(speed_on_checkpoint and preview_sampling is not None)
         if preview_sampling is not None and not self.speed_on_checkpoint:
@@ -221,6 +261,7 @@ class WorkbenchEngine:
             precision = "bf16"
         self.dit, self.swapped = quant.load_base(self.driver, dit_path, device, precision, blocks_to_swap,
                                                  supports_backward=False)
+        self._swap_parked = False                       # loaded in its streaming layout (_park_dit)
         if self.swapped:
             self.driver.block_swap_mode(self.dit, inference=True)
         self.precision = precision
@@ -271,12 +312,18 @@ class WorkbenchEngine:
             raise RuntimeError("Pipeline not loaded; call ensure_pipeline() first.")
         if self.primary_network is not None:
             raise RuntimeError("Primary already loaded — call reset() to swap.")
-        n = self._attach(path, PRIMARY)
+        if not path:                                   # no LoRA: the base model, through a zero adapter
+            n = self.net.add_zero(PRIMARY)
+            self.net.move_adapter(PRIMARY, self.device)
+            self.__dict__.setdefault("_eq", {}).pop(PRIMARY, None)
+        else:
+            n = self._attach(path, PRIMARY)
         self.primary_network = self.net
-        self._clear_blend_state()
-        self.primary_path = path
-        self.primary_block_ids = self.net.adapter_blocks(PRIMARY)
-        self.primary_hash = self._hash(path)
+        # a primary swapped in with a donor still loaded (Unload primary) keeps the donor's blend
+        self._clear_blend_state(PRIMARY if self.donor_network is not None else None)
+        self.primary_path = path or ""
+        self.primary_block_ids = self.net.adapter_blocks(PRIMARY) if path else []
+        self.primary_hash = self._hash(path) if path else ""
         self._invalidate_baseline_cache()
         self._invalidate_activation_cache()
         logger.info("%s primary: %s (%d Linears, %d blocks)", self.desc.display_name, path, n,
@@ -325,6 +372,21 @@ class WorkbenchEngine:
         self.donor_path = path
         self.donor_block_ids = self.net.adapter_blocks(DONOR)
         self._invalidate_activation_cache()
+
+    def unload_primary(self):
+        """Take the primary out without a full reset (Studio's Unload primary, which puts the zero adapter in its
+        place; RefMod changing its LoRA), as unload_donor does for the donor."""
+        if self.primary_network is not None:
+            self.unload_epochs(PRIMARY)
+            self.net.remove(PRIMARY)
+            self.__dict__.setdefault("_eq", {}).pop(PRIMARY, None)
+            self.primary_network = None
+            self.primary_path = None
+            self.primary_hash = None
+            self.primary_block_ids = set()
+            self._clear_blend_state(PRIMARY)
+            self._invalidate_baseline_cache()
+            self._invalidate_activation_cache()
 
     def unload_donor(self):
         if self.donor_network is not None:
@@ -478,6 +540,9 @@ class WorkbenchEngine:
         """Per-block strength / on-off and each LoRA's load strength, live (no reload)."""
         if self.primary_network is None:
             return
+        if self.frank is not None:              # Frankenstein mode: the sliders are blend weights, the LoRA a zero
+            self.frank.set(self.frank_weights(state))
+            return
         targets = []
         for role, who in ((PRIMARY, "primary"), (DONOR, "donor")):
             scale = float(getattr(state, f"{who}_scale", 1.0))
@@ -519,13 +584,41 @@ class WorkbenchEngine:
         self._cancel_event.clear()
 
     # ---- rendering ----------------------------------------------------------------------------------
+    def _sample_with_memory(self, sample):
+        return sample()
+
     def _park_dit(self, where):
-        if self.dit is not None and not getattr(self, "swapped", 0):   # a swapped DiT keeps its streaming layout
-            from fizgig.families import quant
-            quant.move(self.dit, where)
-            if where == "cpu":
-                gc.collect()
-                torch.cuda.empty_cache()
+        if self.dit is None:
+            return
+        from fizgig.families import quant
+        if getattr(self, "swapped", 0):
+            # A swapped DiT's resident part parks too: a 12 GB card can't hold it beside the text encoder or the VAE
+            # (#377, diagnosed and fixed by @UNfukashigi). It comes back in its streaming layout - the swapped blocks
+            # on the CPU, the rest on the card - and only when it was parked (this also runs after every decode).
+            if not hasattr(self.dit, "move_to_device_except_swap_blocks"):
+                return                                  # a model without that layout keeps it as it is
+            if torch.device(where).type == "cpu":
+                # only on a card with too little room beside it: moving ~6 GB out and back costs a render 8-16 s
+                # (Krea 2, 1024 x 1024, 5090), and a 16 GB card held the encoder (+5.3 GB) and decode (+2.3 GB) anyway
+                if not getattr(self, "_swap_parked", False) and _free_vram_gb() < SWAP_PARK_FREE_GB:
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()        # block transfers in flight finish before their weights move
+                    quant.move(self.dit, "cpu")
+                    self._swap_parked = True
+                    gc.collect()
+                    torch.cuda.empty_cache()
+            elif getattr(self, "_swap_parked", False):
+                self.dit.move_to_device_except_swap_blocks(torch.device(where))
+                self.driver.block_swap_mode(self.dit, inference=True)
+                self._swap_parked = False
+            return
+        quant.move(self.dit, where)
+        if where == "cpu":
+            gc.collect()
+            torch.cuda.empty_cache()
+
+    def _finish_decode(self):
+        self._park_dit(self.device)
 
     @property
     def reference_kind(self):
@@ -557,8 +650,9 @@ class WorkbenchEngine:
         if key not in self._prompt_cache:
             if self.lowmem:
                 self._park_dit("cpu")
-                self.vae.to(self.device)
             try:
+                if self.lowmem:
+                    self.vae.to(self.device)
                 z = self.driver.encode_images(self.vae, [self._fit_reference(path, width, height)])[0]
             finally:
                 if self.lowmem:
@@ -640,10 +734,17 @@ class WorkbenchEngine:
     def _settings_key(self):
         ps = self.preview_settings
         opts = tuple(sorted((self.driver.options or {}).items())) if self.driver is not None else ()
+        opts += tuple(sorted((getattr(self, "render_options", None) or {}).items()))
         return (None if ps is None else (ps.get("steps"), ps.get("cfg"), ps.get("negative"), ps.get("turbo"))), opts
 
     def sampling(self):
-        """(steps, cfg, sigmas, options) previews use."""
+        """(steps, cfg, sigmas, options) previews use: the model's sampling, plus Studio's own picks of the Samples-tab
+        choices it offers (render_options, e.g. the sampler)."""
+        steps, cfg, sigmas, options = self._sampling()
+        ro = getattr(self, "render_options", None) or {}
+        return steps, cfg, sigmas, tuple(options or ()) + tuple(sorted(ro.items()))
+
+    def _sampling(self):
         ps = self.preview_settings
         if ps is not None and (getattr(self, "checkpoint_sampling", None) is None
                                or getattr(self, "speed_on_checkpoint", False)):
@@ -754,9 +855,10 @@ class WorkbenchEngine:
 
         act = self._act_for_render()
         if act is not None:
+            from fizgig.krea2.generation_attention import wanted as sage_wanted
             key, sig = self._act_ctx
             key = repr((key, steps, cfg, None if sigmas is None else [float(v) for v in sigmas], options,
-                        neg_cond is not None, bool(self.int8_attention)))
+                        neg_cond is not None, bool(self.int8_attention), sage_wanted()))
 
         def _step(done, total):
             if act is not None:
@@ -788,27 +890,30 @@ class WorkbenchEngine:
                                                if source is not None and self.source_repaint is not None else {}),
                                             **({"refer": refer} if refer is not None else {}),
                                             **({"refs": [r.to(self.device) for r in refs]} if refs else {}))
-        try:
-            if act is None:
-                lat = _generate()
-            else:
+        def _sample():
+            nonlocal act
+            if act is not None:
                 try:
                     with act.render(self.dit, self._act_modules, key, sig):
-                        lat = _generate()
+                        return _generate()
                 except torch.OutOfMemoryError:
                     # the cache's share of the card was the difference: give it back and render plainly
                     logger.warning("Reuse unchanged blocks: out of memory with the cache - rendering without it")
                     self._invalidate_activation_cache()
                     act = None
-                    lat = _generate()
+            return _generate()
+
+        try:
+            lat = self._sample_with_memory(_sample)
         finally:
             activity = self._stop_meter(meter)
         if getattr(self.desc, "reference_strength", False):
             self._last_frame_latent = lat[0].detach().to("cpu")     # the next travel frame may edit this one
         if self.lowmem:
             self._park_dit("cpu")
-            self.vae.to(self.device)
         try:
+            if self.lowmem:
+                self.vae.to(self.device)
             try:
                 out = self.driver.decode(self.vae, lat, width, height)
             except torch.OutOfMemoryError:
@@ -830,7 +935,7 @@ class WorkbenchEngine:
         finally:
             if self.lowmem:
                 self.vae.to("cpu")
-                self._park_dit(self.device)
+                self._finish_decode()
 
     def _start_meter(self):
         """Block activity (description block_activity): tag each wrapped Linear with its block - only those along
@@ -938,7 +1043,8 @@ class WorkbenchEngine:
     def _act_for_render(self):
         """The activation cache for this render, or None (Turbo off, no family cache, a streamed DiT, or a render
         generate_preview did not set up: prompt / seed travel, the baseline)."""
-        if not self.turbo_preview or self._act_ctx is None or getattr(self, "swapped", 0) or self.dit is None:
+        if not self.turbo_preview or self._act_ctx is None or getattr(self, "swapped", 0) or self.dit is None \
+                or self.frank is not None:     # Frankenstein mode rewrites the blocks themselves: nothing to reuse
             return None
         if self._act is None:
             from fizgig.families.act_cache import ActivationCache
@@ -974,6 +1080,8 @@ class WorkbenchEngine:
         base.donor_scale = 0.0              # the primary alone: a loaded donor stays out of the left pane
         for bs in base.blocks.values():
             bs.donor_enabled = False
+            if self.frank is not None:      # Frankenstein mode: the Baseline is the loaded model, nothing blended
+                bs.primary_strength = 0.0
         self._act_bypass = True             # the baseline would overwrite the tweaked render's cache
         try:
             img = self.generate_preview(base)
@@ -984,7 +1092,10 @@ class WorkbenchEngine:
 
     def same_as_baseline(self, state):
         """True when the tweaked render would be the baseline: every primary block on at 1.0 and no donor block
-        contributing (no donor, its load strength 0, or each of its blocks off or at 0)."""
+        contributing (no donor, its load strength 0, or each of its blocks off or at 0). Frankenstein mode: nothing
+        blended."""
+        if self.frank is not None:
+            return not any(w > 0.0 for w in self.frank_weights(state).values())
         if any(not bs.primary_enabled or float(bs.primary_strength) != 1.0 for bs in state.blocks.values()):
             return False
         if self.donor_network is None or float(getattr(state, "donor_scale", 1.0)) == 0.0:
@@ -1248,6 +1359,7 @@ class WorkbenchEngine:
                 except Exception:
                     pass
         self.dit = self.vae = self.net = None
+        self.frank = None
         self.pipeline = None
         self.speed = None
         self._speed_follow = None

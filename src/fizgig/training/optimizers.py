@@ -23,7 +23,10 @@ from __future__ import annotations
 
 import ast
 import importlib
+import importlib.util
+import functools
 import logging
+import math
 
 # [fork] torch is imported inside create_optimizer, not here: every family description now imports
 # MUON_DEFAULT_ARGS from this module (the Muon presets), and the web server, built never to load torch,
@@ -95,15 +98,23 @@ def ft_optimizer(name) -> str:
     return n if n in FT_OPTIMIZERS else FT_DEFAULT_OPTIMIZER
 
 
-def available_optimizers() -> list[str]:
-    """Catalog entries whose backing package is actually importable on this machine."""
+def available_optimizers(*, probe: bool = True) -> list[str]:
+    """Catalog entries with their backing package available.
+
+    UI discovery uses probe=False: check installation without loading optional
+    native libraries (notably bitsandbytes' ROCm runtime) merely to draw a combo.
+    Actual optimizer construction still imports and validates its implementation.
+    """
     out = []
     for name, (module, _desc) in _CATALOG.items():
         if module is None:
             out.append(name)
             continue
         try:
-            importlib.import_module(module)
+            if probe:
+                importlib.import_module(module)
+            elif importlib.util.find_spec(module) is None:
+                continue
             out.append(name)
         except Exception:
             pass
@@ -181,8 +192,114 @@ def group_rates(optimizer) -> str:
         rates = fn()
     except Exception:
         return ""
+    brakes = automagic4_brakes(optimizer)          # Automagic v4: each group's working rate (rate x mean brake)
+    if brakes:
+        rates = [r * b for r, (b, _s) in zip(rates, brakes)]
     return "  ".join(f"{g.get('family', i)} {r:.2e}"
                      for i, (g, r) in enumerate(zip(optimizer.param_groups, rates)))
+
+
+def _no_grad(fn):
+    """[fork] torch.no_grad() as a decorator that imports torch when called, not when this module loads (see the note
+    above the imports: the web server reaches this module without loading torch)."""
+    @functools.wraps(fn)
+    def run(*a, **k):
+        import torch
+        with torch.no_grad():
+            return fn(*a, **k)
+    return run
+
+
+@_no_grad
+def automagic4_brakes(optimizer):
+    """Automagic v4's brake per param group, read from its state after the last step: [(mean balance, share of
+    weights braked), ...], or None for another optimizer. v4 sits at its rate (usually its cap) and multiplies each
+    weight's step by balance = min(1, reference / sensitivity), sensitivity = sqrt(bias-corrected second moment)
+    (automagic4.py _update_param, recomputed here from the same state so the vendored file stays upstream's). The
+    weights' real movement is the rate times the balance, so the rate alone reads as a flat line at the cap (#349,
+    #353). Element-weighted; a param with no reference yet (the measuring first step) counts as unbraked. One GPU sync
+    per call: the caller reads it now and then, not every step."""
+    if optimizer is None or optimizer.__class__.__name__ != "Automagic4":
+        return None
+    import torch
+    out = []
+    for group in optimizer.param_groups:
+        sums, counts = [], []          # per param: (sum of balance, number braked) as GPU scalars, read once below
+        unbraked = n = 0
+        for p in group["params"]:
+            st = optimizer.state.get(p)
+            if not st or "step" not in st:
+                continue
+            n += p.numel()
+            ref = st.get("sens_ref")
+            if ref is None:
+                unbraked += p.numel()
+                continue
+            bias = 1.0 - group["beta2"] ** int(st["step"])
+            if p.dim() >= 2:
+                inv = optimizer._approx_sq_grad(st["exp_avg_sq_row"].float(), st["exp_avg_sq_col"].float())
+            else:
+                inv = (st["exp_avg_sq"].float() + group["eps"]).rsqrt()
+            bal = inv.mul_(ref.float() * math.sqrt(bias)).clamp_(max=1.0)
+            sums.append(bal.sum().double() if not sums else bal.sum().double().to(sums[0].device))
+            counts.append((bal < 1.0).sum().double().to(sums[0].device))
+            del bal, inv
+        if not n:
+            out.append((1.0, 0.0))
+            continue
+        bsum = float(torch.stack(sums).sum()) if sums else 0.0
+        braked = float(torch.stack(counts).sum()) if counts else 0.0
+        out.append(((bsum + unbraked) / n, braked / n))
+    optimizer._fizgig_brakes = out             # the last reading, for the bar and the step log without another sync
+    return out
+
+
+def automagic4_braked(optimizer):
+    """The share of weights Automagic v4 braked at the last reading (automagic4_brakes), averaged over its groups;
+    None for another optimizer or before the first reading. No GPU work."""
+    out = getattr(optimizer, "_fizgig_brakes", None) if optimizer is not None else None
+    return sum(s for _b, s in out) / len(out) if out else None
+
+
+def automagic4_refs(optimizer):
+    """Each param group's sensitivity reference (Automagic v4's _group_ref, measured on its first steps: a weight more
+    sensitive than this is braked), as floats; None for another optimizer."""
+    refs = getattr(optimizer, "_group_ref", None) if optimizer is not None else None
+    if optimizer is None or optimizer.__class__.__name__ != "Automagic4" or refs is None:
+        return None
+    return [float(r.float().mean()) if r is not None else None for r in refs]
+
+
+def shown_lr(optimizer) -> float:
+    """The rate to show (the run card, the loss chart's rate line, the epoch log): optimizer_lr, except Automagic v4,
+    whose working rate is each group's rate times its mean brake (automagic4_brakes), averaged over the groups."""
+    brakes = automagic4_brakes(optimizer)
+    if not brakes:
+        return optimizer_lr(optimizer)
+    try:
+        rates = optimizer.get_learning_rates()
+    except Exception:
+        return optimizer_lr(optimizer)
+    return sum(r * b for r, (b, _s) in zip(rates, brakes)) / max(1, len(rates))
+
+
+def automagic4_detail(optimizer) -> str:
+    """For the epoch log: "rate 2.50e-04 x mean brake 0.41, 63% of weights braked", or "" for another optimizer."""
+    brakes = automagic4_brakes(optimizer)
+    if not brakes:
+        return ""
+    try:
+        rates = optimizer.get_learning_rates()
+    except Exception:
+        return ""
+    k = max(1, len(rates))
+    refs = automagic4_refs(optimizer) or []
+    names = [g.get("family", str(i)) for i, g in enumerate(optimizer.param_groups)]
+    ref = "  ".join((f"{n} {r:.2e}" if len(refs) > 1 else f"{r:.2e}")     # one group: no "0" label
+                    for n, r in zip(names, refs) if r is not None)
+    return (f"rate {sum(rates) / k:.2e} x mean brake {sum(b for b, _s in brakes) / k:.2f}, "
+            f"{100 * sum(s for _b, s in brakes) / k:.0f}% of weights braked"
+            + (f"; sensitivity references {ref}" if ref else ""))
 
 
 def owns_its_rate(optimizer) -> bool:

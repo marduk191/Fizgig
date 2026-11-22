@@ -59,9 +59,12 @@ for d in FAMS:
     if "SAMPLE_WIDTH" not in r:
         ck(f"{d.key}: renders no pictures -> no sample size rows", "SAMPLE_HEIGHT" not in r)
         continue
-    ck(f"{d.key}: Samples width / height offer the shared list",
-       tuple(r["SAMPLE_WIDTH"].get("choices") or ()) == tuple(FORM.SIZES)
-       and tuple(r["SAMPLE_HEIGHT"].get("choices") or ()) == tuple(FORM.SIZES))
+    # the shared list, then any bigger sizes the family itself adds (preview_more_sizes, #348: MiniMax H3 Image's 3072
+    # and 4096) - never a family's own list in place of the shared one
+    _want = tuple(FORM.SIZES) + tuple(str(x) for x in (getattr(d, "preview_more_sizes", ()) or ()))
+    ck(f"{d.key}: Samples width / height offer the shared list (plus the family's own bigger sizes)",
+       tuple(r["SAMPLE_WIDTH"].get("choices") or ()) == _want and tuple(r["SAMPLE_HEIGHT"].get("choices") or ()) == _want,
+       r["SAMPLE_WIDTH"].get("choices"))
     # A video model's default can sit off the shared list (Vimoo 1.0 Lite: 832 x 480, a 16:9-ish clip): the web UI
     # puts an off-list value at the top of the dropdown and keeps it (checked below). It must still be a size the
     # model can render, a positive multiple of 16.

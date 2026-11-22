@@ -59,6 +59,8 @@ class _Handler:
     def _places(self):
         return []
 
+    _first_folder = staticmethod(S.Handler._first_folder)   # the real candidate rule: _browse and _native_pick share it
+
 
 def opened(targets):
     return os.path.normcase(os.path.normpath(S.Handler._browse(_Handler(), targets)["path"]))
@@ -150,6 +152,40 @@ elif all((m_lora, m_ref, m_form, m_q)):
         ck("  a single path is still one path=",
            urllib.parse.parse_qs(o["q_one"].split("?", 1)[1]).get("path") == ["C:/x"], o["q_one"])
         ck("  no candidates is a plain listing request", o["q_none"] == "/api/browse?", o["q_none"])
+
+# --- 2b. the computer's own Open window (upstream's native picker, Preferences' option) ---------------------
+# pick() asks /api/native_pick first when the option is on, with the same start. Sent as one string, the LoRA
+# pickers' candidate list became "a,b" (JavaScript joins an array with commas) - a folder that doesn't exist. It must
+# send every candidate as browse() does, and the server must resolve them as Fizgig's own chooser does.
+m_n = re.search(r"const r = await api\(`/api/native_pick\?dir=\$\{dirOnly \? 1 : 0\}&` \+\s*(\[\]\.concat\(start \|\| \"\"\).*?)\);",
+                JS, re.S)
+ck("pick() sends the native window every candidate (not a comma-joined string)", m_n is not None)
+if NODE and m_n:
+    r = subprocess.run([NODE, "-e", "const start = ['C:/a b/loras', 'D:/out&put']; console.log(" + m_n.group(1) + ")"],
+                       capture_output=True, text=True, timeout=60)
+    q = urllib.parse.parse_qs(r.stdout.strip(), keep_blank_values=True)
+    ck("  each its own path=, in order", q.get("path") == ["C:/a b/loras", "D:/out&put"], r.stdout.strip())
+
+import fizgig.web.native_pick as _NP  # noqa: E402
+_seen = []
+_real_pick, _real_prefs = _NP.pick, S.load_prefs
+_NP.pick = lambda path, dir_only: _seen.append((path, dir_only)) or {"cancelled": True}
+S.load_prefs = lambda: {"native_file_window": "1"}
+
+
+class _NHandler(_Handler):
+    def _local_viewer(self):
+        return True
+
+
+try:
+    S.Handler._native_pick(_NHandler(), {"path": [stale, out_dir], "dir": ["0"]})
+    ck("the server opens the native window at the first candidate that exists (a stale pref skipped)",
+       _seen and norm(_seen[-1][0]) == norm(out_dir) and _seen[-1][1] is False, _seen)
+    S.Handler._native_pick(_NHandler(), {"path": [lora_dir], "dir": ["1"]})
+    ck("  a single path still opens there", _seen and norm(_seen[-1][0]) == norm(lora_dir), _seen[-1:])
+finally:
+    _NP.pick, S.load_prefs = _real_pick, _real_prefs
 
 # --- 3. every LoRA picker uses it -----------------------------------------------------------------
 for field in ("rySingle", "pfLora", "exSource", "mdPath", "stPrimary", "rmLora"):

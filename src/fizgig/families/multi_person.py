@@ -21,9 +21,8 @@ import re
 from fizgig.utils.image import flatten
 from fizgig.utils.upright import open_upright
 
+from fizgig.dataset.caption_file import read_caption
 from fizgig.dataset.masks import is_mask_file
-
-from fizgig.dataset.caption_text import read_caption  # [fork] any encoding, as training reads them
 
 REPO = "ShootTheSound/fizgig-multi-person-strangers"
 REVISION = "8aeb77502234781cb5dca524994c80efcaa51024"      # pinned: a run's composites never change underneath it
@@ -58,9 +57,19 @@ def _kind(kind, noun):
     return kind if kind in ("person", "thing") else ("person" if noun.lower() in PEOPLE_WORDS else "thing")
 
 
+def class_phrase(word):
+    """What a subject is, as DOP puts it in the trigger word's place: "man" -> "a man", "old man" -> "an old man"; a
+    phrase that already starts with a / an / the, or nothing, as it is."""
+    w = str(word or "").strip()
+    if not w or re.match(r"^(a|an|the)\s", w, re.I):
+        return w
+    return ("an " if w[0].lower() in "aeiou" else "a ") + w
+
+
 def dop_caption(caption, pairs):
-    """DOP's caption (the trainer's): every trigger in it swapped for its class word (dropped when that is empty), or
-    None when the caption has none of the triggers - that image has nothing to keep apart."""
+    """DOP's caption (the trainer's): every trigger in it swapped for its class word (dropped when that is empty, or
+    when the caption already says it right after the trigger - "slcp, a man walking" is "a man walking", never "a man,
+    a man walking"), or None when the caption has none of the triggers - that image has nothing to keep apart."""
     if not caption:
         return None
     out, hit = caption, False
@@ -68,7 +77,11 @@ def dop_caption(caption, pairs):
         pat = re.compile(r"(?<!\w)" + re.escape(trigger) + r"(?!\w)", re.I)
         if pat.search(out):
             hit = True
-            out = pat.sub(lambda _m, c=cls: c, out)
+            noun = cls.split()[-1] if cls.strip() else ""
+            said = re.compile(r"\s*,?\s*(?:(?:a|an|the)\s+)?(?:[\w'-]+\s+){0,2}?" + re.escape(noun) + r"(?!\w)",
+                              re.I) if noun else None
+            src = out
+            out = pat.sub(lambda m, c=cls: "" if said and said.match(src, m.end()) else c, src)
     if not hit:
         return None
     out = re.sub(r"\s*,\s*(?:,\s*)+", ", ", out)            # a dropped trigger leaves ", ," or a stray comma behind
@@ -96,8 +109,9 @@ def caption_trigger(folder, ext=".txt"):
     return word if n * 2 >= len(caps) else ""
 
 
-def sample_caption(folder, trigger, ext=".txt"):
-    """The folder's first caption (by file name) that holds the trigger, for the Subjects card's preview."""
+def sample_caption(folder, trigger, ext=".txt", multi=False):
+    """The folder's first caption (by file name) that holds the trigger, for the Subjects card's preview. multi
+    (Several captions per picture): a file's lines are captions of their own, so one line, not the whole file."""
     try:
         names = sorted(n for n in os.listdir(folder) if n.lower().endswith(ext.lower()) and not n.startswith(PREFIX))
     except OSError:
@@ -105,13 +119,14 @@ def sample_caption(folder, trigger, ext=".txt"):
     pat = re.compile(r"(?<!\w)" + re.escape(trigger) + r"(?!\w)", re.I) if trigger else None
     first = ""
     for n in names:
-        c = read_caption(os.path.join(folder, n))
-        if c is None:
+        try:
+            c = read_caption(os.path.join(folder, n)).strip()      # as training reads it
+        except OSError:
             continue
-        c = c.strip()
-        first = first or c
-        if pat is None or pat.search(c):
-            return c
+        for c in ([ln.strip() for ln in c.splitlines() if ln.strip()] or [""]) if multi else [c]:
+            first = first or c
+            if pat is None or pat.search(c):
+                return c
     return first
 
 
@@ -192,9 +207,10 @@ def _captions(folder, ext):
         return []
     out = []
     for n in names:
-        c = read_caption(os.path.join(folder, n))
-        if c is not None:
-            out.append(c.strip())
+        try:
+            out.append(read_caption(os.path.join(folder, n)).strip())
+        except OSError:
+            pass
     return out
 
 
