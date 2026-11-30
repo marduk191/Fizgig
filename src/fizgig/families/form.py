@@ -97,7 +97,7 @@ DEFAULTS = {
     "FAMILY_SUBJECT_KIND3": "From its captions", "FAMILY_SUBJECT_KIND4": "From its captions",
     "SAVE_STATE_ON_TRAIN_END": True, "KEEP_LAST_N_STATES": "2", "KREA2_LOSS_WATCH": False,
     "KREA2_PER_IMAGE_LR": False, "KREA2_AUTO_RECAPTION": False, "TRAIN_SUBFOLDERS": False, "TRAIN_SUBFOLDER_REPEATS": False, "MULTI_CAPTION": False, "CAPTION_TRIGGER_WORD": "",
-    "RECAPTION_FIRST": "Training caption (person or character)", "RECAPTION_SECOND": "Exhaustive detail (person or character)", "KREA2_WARMUP_LOOK": False,
+    "RECAPTION_FIRST": "Training caption (person or character)", "RECAPTION_SECOND": "Exhaustive detail (person or character)", "RECAPTION_REVISE": True, "KREA2_WARMUP_LOOK": False,
     "FAMILY_PRECISION": launch.PRECISION_LABELS["auto"], "FAMILY_EMA": "0.98 (recommended)",
     "FAMILY_TRAINING_ADAPTER": True, "FAMILY_KIND": "standard", "FAMILY_FAST_ID": False,
     "FAMILY_MULTICONCEPT": False, "FAMILY_CONCEPT_DIR": "", "FAMILY_CONCEPT_COUNT": "2 subjects",
@@ -356,7 +356,7 @@ def form(desc):
         _row("SEED", "Seed"),
         _row("CONTEXT_LORA_PATH", "Context LoRA", "path",
              "Trains with an existing LoRA active on the base. Use the same LoRA and strength at inference.",
-             upload=True, start="lora"),
+             upload=True, start="lora", accept=".safetensors"),
         _row("CONTEXT_LORA_STRENGTH", "Context LoRA strength"),
         None if not pictures else _row("DATASET_MEGAPIXELS", "Target Megapixels", "combo",
              "Images are resized to this area, any aspect ratio: 0.25 = 496 x 496, 1.0 = 992 x 992, 1.05 = 1024 x 1024, 2.4 = 1536 x "
@@ -409,6 +409,12 @@ def form(desc):
             _row("RECAPTION_SECOND", "Second try uses", "choice",
                  "Used when the first new caption didn't help. Set separately from the first try.",
                  [label for _key, label in _recaption_choices()]),
+            _row("RECAPTION_REVISE", "First try corrects the caption you wrote, instead of starting over", "check",
+                 "The first try is given the picture's caption as it is now: it fixes what the picture doesn't show "
+                 "and adds what's missing, and keeps your words and terms where they still fit. Best for concept "
+                 "LoRAs, where your own terms matter. The second try still writes a new caption from the picture. "
+                 "Your original caption is kept: Edit caption on the image's tile offers it back. On by default; untick it "
+                 "for a new caption written from the picture on the first try as well."),
             _row("CAPTION_TRIGGER_WORD", "Trigger word", hint="Used by Auto-recaption (below): it adds this word at the "
                  "end of a new caption. The training folder's word, the same as the Captions tab's."),
         ]
@@ -527,7 +533,7 @@ def form(desc):
     # the on/off tiles together at the bottom of the card, under every plain box (Adaptive LR stays beside its Min/Max)
     TILES = ("KREA2_LOSS_WATCH", "KREA2_PER_IMAGE_LR", "KREA2_WARMUP_LOOK", "KREA2_AUTO_RECAPTION", "FAMILY_FAST_ID",
              "FAMILY_TRAINING_ADAPTER")
-    UNDER = ("RECAPTION_FIRST", "RECAPTION_SECOND")      # Auto-recaption's pickers, straight under the tiles
+    UNDER = ("RECAPTION_FIRST", "RECAPTION_SECOND", "RECAPTION_REVISE")      # Auto-recaption's pickers, straight under the tiles
     params = ([r for r in params if not (r and r["key"] in TILES + UNDER)] + [r for r in params if r and r["key"] in TILES]
               + [r for r in params if r and r["key"] in UNDER])
     add("params", "Training Parameters", "training", params)
@@ -593,7 +599,7 @@ def form(desc):
                  "so the previews can look better than the LoRA really is." + (
                      "\nWith extra pictures: put the test photo's own in the Extra pictures folder the same way "
                      "(test_1.jpg, test_2.jpg ... for test.jpg)." if desc.edit_references > 1 else ""),
-                 upload=True, start="data"),
+                 upload=True, start="data", accept="image/*"),
         ])
     if desc.slider_training:
         srcs = slider_sources(desc)
@@ -728,7 +734,7 @@ def form(desc):
         _row("METADATA_TAGS", "Tags"),
         _row("METADATA_TRIGGER_PHRASE", "Trigger phrase", hint="Blank uses the captions' trigger word."),
         _row("METADATA_THUMBNAIL", "Thumbnail", "path", "Blank embeds the latest preview; type off for none.",
-             upload=True, start="output"),
+             upload=True, start="output", accept="image/*"),
         _row("ENABLE_CACHE", "Prepare the cache before training", "check"),
     ], collapsed=True)
 
@@ -833,14 +839,14 @@ def form(desc):
              if desc.reference_kind == "vision" else
              "Optional - every preview edits this photo with its prompt, at the photo's shape. Leave empty for normal "
              "previews. An Edit LoRA run previews on the photo set on its own card instead.",
-             upload=True, start="data") if desc.reference_kind else None,
+             upload=True, start="data", accept="image/*") if desc.reference_kind else None,
         *[_row(f"SAMPLE_{kf.upper()}_FRAME", f"{kf.capitalize()} frame", "path",
                f"Optional - every clip preview {'starts' if kf == 'first' else 'ends'} on this picture, cropped to the "
                "preview's shape from its centre. For a LoRA captioned for what happens next in a clip (an "
                "image-to-video dataset), whose previews mean little without the picture they start from. Leave "
                "empty for normal previews. A still preview uses neither; the Reference training base ignores both. "
                "A change reaches a run at its next Start or Resume.",
-               upload=True, start="data") for kf in desc.preview_keyframes],
+               upload=True, start="data", accept="image/*") for kf in desc.preview_keyframes],
         # a picture size only for a model that makes pictures (ACE-Step's previews are songs: the launcher then
         # uses the description's own preview size)
         _row("SAMPLE_WIDTH", "Width", "choice", choices=sizes, default=str(desc.preview_width)) if pictures else None,
@@ -1279,7 +1285,7 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
     if not captioner:
         hidden |= {"KREA2_AUTO_RECAPTION", "CAPTION_TRIGGER_WORD"}
     if not captioner or not values.get("KREA2_AUTO_RECAPTION"):
-        hidden |= {"RECAPTION_FIRST", "RECAPTION_SECOND"}
+        hidden |= {"RECAPTION_FIRST", "RECAPTION_SECOND", "RECAPTION_REVISE"}
     kind = _kind(desc, values)
     # a regularisation dataset (the Subjects card's last fold, #332): the rest of the card is set aside for the run -
     # greyed, its values kept - so nothing it would switch on elsewhere (Isolation's loss watch off) applies either
@@ -1312,8 +1318,8 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
     if desc.masked_training:
         prompt_slider = kind == "slider" and launch.slider_on(desc, {"FAMILY_SLIDER": True, "FAMILY_SLIDER_SOURCE": (
             "prompts" if values.get("FAMILY_SLIDER_SOURCE") == "Prompts" else "pairs")}, "prompts")
-        media = launch.dataset_media(image_folder) if image_folder else {"photo"}
-        if prompt_slider or (media and "photo" not in media):
+        subs = "TRAIN_SUBFOLDERS" not in hidden and bool(values.get("TRAIN_SUBFOLDERS"))
+        if prompt_slider or launch.no_photos(image_folder, subs):     # the same test the run makes (masked_on, #402)
             hidden.add("masks")             # a prompt slider makes its own pictures; a folder of clips has none to mask
             hidden |= {"FACE_BOOST", "FACE_BOOST_AREA"}   # nor anything for Element boost to find
         elif not values.get("MASKED_TRAINING"):
@@ -1549,7 +1555,7 @@ def state(desc, values, image_folder="", captioner="", speed_file=False, checkpo
     if kind == "slider":         # the trainer turns these off for a slider: a slider step has two targets, not one
         hidden |= {"ADAPTIVE_LR", "ADAPTIVE_LR_MIN", "ADAPTIVE_LR_MAX", "FAMILY_EMA", "KREA2_LOSS_WATCH",
                    "KREA2_PER_IMAGE_LR", "KREA2_WARMUP_LOOK", "KREA2_AUTO_RECAPTION", "CAPTION_TRIGGER_WORD",
-                   "RECAPTION_FIRST", "RECAPTION_SECOND"}
+                   "RECAPTION_FIRST", "RECAPTION_SECOND", "RECAPTION_REVISE"}
     if kind == "finetune":       # the model itself trains: no LoRA (rank, alpha), every noise level, its own continue
         hidden |= {"MIN_TIMESTEP", "MAX_TIMESTEP", "NETWORK_DIM", "NETWORK_ALPHA", "RESUME_TRAINING"}
     if str(values.get("TARGET_LAYERS") or "") != "Custom":   # the block picker is Model Area's Custom
@@ -1804,7 +1810,7 @@ def _option_values(desc, values):
 
 
 def inputs(desc, values, *, models, python, repo_dir, image_folder, cache_root, samples_dir, inference_int8=False,
-           captioner="", caption_overrides=None, caption_concept=""):
+           captioner="", caption_overrides=None, caption_concept="", send_only_swap=False):
     """The launch plan's inputs from the form's values, as the desktop's _family_launch_inputs builds them."""
     v = {**DEFAULTS, **({"SAMPLE_PROMPT": desc.sample_prompt} if desc.sample_prompt else {}), **values}
     kind = _kind(desc, v)
@@ -1846,6 +1852,7 @@ def inputs(desc, values, *, models, python, repo_dir, image_folder, cache_root, 
         clip_megapixels=s("CLIP_MEGAPIXELS") if "clip" in desc.media else "",
         enable_bucket=b("ENABLE_BUCKET"), no_upscale=b("BUCKET_NO_UPSCALE"), cache_root=cache_root,
         blocks_swap=s("BLOCKS_SWAP"), enable_cache=b("ENABLE_CACHE"), resuming=bool(s("RESUME_TRAINING")),
+        send_only_swap=bool(send_only_swap),
         loss_watch={"detect": b("KREA2_LOSS_WATCH") and desc.loss_watch,
                     "per_image_lr": b("KREA2_PER_IMAGE_LR") and desc.loss_watch,
                     "warmup": b("KREA2_WARMUP_LOOK") and desc.loss_watch,
@@ -1854,6 +1861,7 @@ def inputs(desc, values, *, models, python, repo_dir, image_folder, cache_root, 
         caption_overrides=caption_overrides, caption_concept=caption_concept,
         recaption_tasks=(_recaption_key(s("RECAPTION_FIRST"), "training"),
                          _recaption_key(s("RECAPTION_SECOND"), "exhaustive")),
+        recaption_revise=b("RECAPTION_REVISE"),
         samples={"enabled": b("SAMPLE_ENABLED"), "every": s("SAMPLE_EVERY_N_EPOCHS"), "later": b("SAMPLE_LATER"),
                  "until": s("SAMPLE_UNTIL_EPOCH"), "after": s("SAMPLE_EVERY_AFTER"), "width": s("SAMPLE_WIDTH"),
                  "height": s("SAMPLE_HEIGHT"), "steps": s("SAMPLE_STEPS"), "cfg": s("SAMPLE_CFG_SCALE") or

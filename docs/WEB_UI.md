@@ -2,9 +2,71 @@
 
 Fizgig is a web page: in its own app window on your computer, in your browser, on a pod, on a machine with no screen, or on your phone or another computer to set up and watch training.
 
+The sidebar lists the tabs in two groups, **TRAIN** (Start to Training, in the order you use them) and **AFTER** (the tools for a trained LoRA). Click a group's heading to fold its tabs away, and again to bring them back; each group remembers how you left it.
+
+## Speed-ups for your graphics card
+
+**Preferences → Speed-ups for your graphics card** holds the settings that help on some cards and not others. It names your card and shows only the group for it. NVIDIA cards get INT8 fast inference, pinned RAM and Faster block swap for Krea 2's block swap, and on Windows the steps to stop the driver moving training into system RAM. AMD cards get INT8 fast inference, Force SageAttention where it's installed, Split large convolutions and MIOpen. Each run reads these when it starts. `FIZGIG_PIN_SWAP`, `FIZGIG_ROCM_BANDS` and `FIZGIG_MIOPEN` (0 or 1) still win over the ticks.
+
+**How to tell if a setting helps:** each training epoch ends with a line in the log like `epoch 3/20  avr_loss=0.0578  step=159  2.17s/step  lr=2.828e-04  peak VRAM 11.2 GB`. Train the same thing once with the setting on and once off, and compare `s/step` (lower is faster) and `peak VRAM`. Give each run a few epochs: the first is usually slower.
+
+### INT8 fast inference
+
+Makes pictures faster: training previews, Studio, LoRA Royale and the Profiler. It doesn't change training.
+
+- **NVIDIA:** on by default, and best left on. The pictures are near-identical to the model's own file. Turn it off only to compare against that file, or if previews look wrong.
+- **AMD:** off by default, because on AMD the model's own file is quicker and needs far less memory (Krea 2 at 2048 x 2048 on an RX 9070 XT: about twice as fast, with a quarter of the RAM). Turn it on only to try it on your card.
+
+### Keep swapped blocks in pinned RAM
+
+For Krea 2 training with **Blocks Swap** on (NVIDIA). Off by default.
+
+With Blocks Swap, part of the model waits in your computer's RAM and is copied to the graphics card as it's needed. This setting reserves that part of RAM for the card, so the copies go faster. It needs plenty of spare RAM, and on some machines it's slower, not faster:
+
+| Machine | Result |
+|---|---|
+| RTX 5090, 128 GB RAM | 1.5x faster (3.06 to 2.01 s/step, Krea 2, 16 blocks swapped) |
+| Laptop RTX 4090, 32 GB RAM | about 4% faster, but almost no RAM left free |
+| RTX 4070 Ti, 64 GB RAM | 5.5% slower |
+
+**Try it** if you have a lot of RAM (64 GB or more) and train Krea 2 with Blocks Swap. **Check it worked:** near the start of the run the log says `[block swap] 16 blocks (7.0 GB) in pinned RAM`. If it says `in ordinary RAM`, there wasn't enough free RAM (it needs the swapped part plus 4 GB), so it stayed off. Then compare `s/step` with a run without it. If your computer gets sluggish or other apps run short of memory, turn it off.
+
+### Faster block swap (send-only)
+
+For Krea 2 **LoRA** training with **Blocks Swap** on (NVIDIA). Off by default.
+
+Normally Blocks Swap copies each part of the model to the graphics card and back again. While a LoRA trains, the model itself never changes, so the copy back isn't needed: this setting skips it. It uses the same graphics card memory and gives the same LoRA.
+
+| Machine | Result (Krea 2, 16 blocks swapped) |
+|---|---|
+| RTX 5090 | 1.5x faster (3.28 to 2.17 s/step) |
+| Laptop RTX 4090, 16 GB | about the same speed (6.72 to 6.67 s/step), 0.7 GB less graphics memory |
+
+**Try it** for any Krea 2 LoRA with Blocks Swap on; it can be used with pinned RAM or without. **Check it worked:** the log says `[block swap] 16 blocks' worth swapped, send-only` near the start. It stays off, and the log says why (`send-only off: ...`), for fine-tunes, for NF4, and when fewer than 4 blocks are swapped. If `s/step` isn't better on your machine, there's no harm leaving it off.
+
+### Split large convolutions
+
+For AMD cards: caching your pictures, and turning previews into pictures. On by default.
+
+The step that turns a preview into a picture can, on AMD, try to grab memory the size of the whole picture at once. On a 16 GB card a large preview could fill the card and freeze Windows. This setting does that step in strips instead, which needs about a third of the memory and gives exactly the same picture.
+
+**Leave it on.** Turn it off only if previews or caching go wrong with it on (and tell us on GitHub). `FIZGIG_ROCM_BANDS=0` turns it off too.
+
+### Use AMD's MIOpen for convolutions
+
+For AMD cards: caching and previews. On by default.
+
+MIOpen is AMD's own library for the image-processing steps in caching and previews. Each time it meets a new picture size it searches for the fastest way to run it, and on some cards that search can hang: caching or previews freeze, or get slower and slower, picture after picture.
+
+**Turn it off if** caching or previews freeze or slow down like that. Fizgig then uses PyTorch's own version of those steps, as ComfyUI does on newer Radeon cards, and the log says `[AMD-ROCm] MIOpen off`. If nothing like that happens, leave it on. `FIZGIG_MIOPEN=0` does the same.
+
+### Force SageAttention and the Windows system RAM setting
+
+Force SageAttention (AMD) is described under [Krea 2 generation on ROCm](#krea-2-generation-on-rocm). The NVIDIA setting that stops Windows moving training into system RAM lives in the NVIDIA Control Panel, not in Fizgig: see [Training suddenly several times slower?](INSTALL.md#training-suddenly-several-times-slower-windows-shared-gpu-memory) (the card's **Show how** opens the same steps).
+
 ## Krea 2 generation on ROCm
 
-In **Preferences → Inference performance**, **Force SageAttention for Krea 2 image generation**
+In **Preferences → Speed-ups for your graphics card** (AMD), **Force SageAttention for Krea 2 image generation**
 uses SageAttention for Krea 2's denoiser, including training previews, Studio, Royale and Profiler.
 It takes effect on the next generated image; training steps keep their existing backend.
 This can avoid PyTorch's high-memory math attention fallback on ROCm. It does not change
@@ -198,13 +260,13 @@ RefMod is in the web UI's model list, right after MiniMax H3, with its RefMod ca
 
 ## Image Prep
 
-The Image Prep tab: resize and convert to PNG, face close-ups, the What will happen summary, Test face detection on one photo, the Look Consistency Filter (pick 3 baselines from the folder's pictures, scan, Auto-Suggest, mark, move the marked ones to `excluded_by_look`), and Make masks for [masked training](MASKED_TRAINING.md). It all runs on the Fizgig machine, on its CPU. Face tools need insightface there (`install_fizgig.py` adds it). Gizmo, for cutting video clips and voice segments, opens in its own window, so it stays in the desktop app.
+The Image Prep tab: resize and convert to PNG, face close-ups, the What will happen summary, Test face detection on one photo, Find duplicate pictures (copies, resized or re-saved versions and near-identical frames, grouped by how alike they are; all but the largest of each group start marked, a click marks or unmarks one, and the marked ones move to `excluded_duplicates`), the Look Consistency Filter (pick 3 baselines from the folder's pictures, scan, Auto-Suggest, mark, move the marked ones to `excluded_by_look`), and Make masks for [masked training](MASKED_TRAINING.md). It all runs on the Fizgig machine, on its CPU. Face tools need insightface there (`install_fizgig.py` adds it). Gizmo, for cutting video clips and voice segments, opens in its own window, so it stays in the desktop app.
 
 ## Captions
 
 The Captions tab's captioning tools run on the machine running Fizgig:
 
-- **Caption All (AI)** with Qwen3-VL (the Krea 2 text encoder from Preferences, or your secondary captioning model), Florence-2, **JoyCaption Beta One** (an 8B captioner made for training captions, good with people, mirrors and every style; it follows the same instructions as Qwen3-VL, downloads 16 GB the first time, and runs in 4-bit on cards under about 19 GB free), or the **WD EVA02 tagger** for booru tags (1girl, long hair, smile…), which anime and illustration models such as Anima were trained on. Choose a task, trigger word, length and Overwrite. With JoyCaption the task menu also has JoyCaption's own caption types (Descriptive, Straightforward, Stable Diffusion prompt, MidJourney prompt, Art critic) with a **Length**, and **extra options** to tick (lighting, camera angle, shot type…) that are added to whichever instruction you pick. Anything else you want it told, including the options left out of the list, goes in the box under the ticks, written as plain sentences ("Mention the colour of her eyes."); they go straight after the main instruction, before the ticked ones. The line under the box shows exactly what it's told. **Edit as Custom…** copies one of its types into Custom… to change it; for the tagger, **Keep tags scoring** (0.35 by default: higher keeps only the tags it's sure of), **Leave out** (tags never to write, like watermark) and whether to keep underscores. Florence-2, JoyCaption and the tagger download themselves the first time, or ahead of time from Preferences (the Captioning models card's Other captioning models, a Download button each), to have them ready or to caption without internet. **Secondary captioning model** (Preferences, the Captioning model card) is optional and takes only a Qwen3-VL file: set it to Qwen3-VL 8B, the bigger model of the same family (Qwen Image 2.1's text encoder), for more detailed captions. The card links the two builds Fizgig reads, fp8 (10.6 GB, about 10.5 GB of VRAM) and bf16 (17.5 GB, about 17 GB); download one and choose it. While it's set it takes the Krea 2 text encoder's place wherever Qwen3-VL captions, the Captions tab's Qwen3-VL and the trainer's auto-recaption (which always uses Qwen3-VL, whatever the Captions tab is set to); empty it to go back to the Krea 2 text encoder. On a card with less VRAM than it needs, it keeps what fits and streams the rest from system RAM, more slowly. **Edit instructions…** changes what the captioner is told for a task: one text for every captioner that follows instructions (Qwen3-VL and JoyCaption), shared with the trainer's auto-recaption. **Static Caption All** gives every file just the trigger word. **Add as another line** (under Overwrite) keeps each file's caption and adds the new one on a line of its own, for [several captions per picture](TRAINING.md#several-captions-per-picture).
+- **Caption All (AI)** with Qwen3-VL (the Krea 2 text encoder from Preferences, or your secondary captioning model), Florence-2, **JoyCaption Beta One** (an 8B captioner made for training captions, good with people, mirrors and every style; it follows the same instructions as Qwen3-VL, downloads 16 GB the first time, and runs in 4-bit on cards under about 19 GB free), or the **WD EVA02 tagger** for booru tags (1girl, long hair, smile…), which anime and illustration models such as Anima were trained on. Choose a task, trigger word, length and Overwrite. With JoyCaption the task menu also has JoyCaption's own caption types (Descriptive, Straightforward, Stable Diffusion prompt, MidJourney prompt, Art critic) with a **Length**, and **extra options** to tick (lighting, camera angle, shot type…) that are added to whichever instruction you pick. Anything else you want it told, including the options left out of the list, goes in the box under the ticks, written as plain sentences ("Mention the colour of her eyes."); they go straight after the main instruction, before the ticked ones. The line under the box shows exactly what it's told. **Edit as Custom…** copies one of its types into Custom… to change it; for the tagger, **Keep tags scoring** (0.35 by default: higher keeps only the tags it's sure of), **Leave out** (tags never to write, like watermark) and whether to keep underscores. Florence-2, JoyCaption and the tagger download themselves the first time, or ahead of time from Preferences (the Captioning models card's Other captioning models, a Download button each), to have them ready or to caption without internet. **Secondary captioning model** (Preferences, the Captioning model card) is optional and takes only a Qwen3-VL file: set it to Qwen3-VL 8B, the bigger model of the same family (Qwen Image 2.1's text encoder), for more detailed captions. The card links the two builds Fizgig reads, fp8 (10.6 GB, about 10.5 GB of VRAM) and bf16 (17.5 GB, about 17 GB); download one and choose it. While it's set it takes the Krea 2 text encoder's place wherever Qwen3-VL captions, the Captions tab's Qwen3-VL and the trainer's auto-recaption (which always uses Qwen3-VL, whatever the Captions tab is set to); empty it to go back to the Krea 2 text encoder. On a card with less VRAM than it needs, it keeps what fits and streams the rest from system RAM, more slowly. **Edit instructions…** changes what the captioner is told for a task: one text for every captioner that follows instructions (Qwen3-VL and JoyCaption), shared with the trainer's auto-recaption. **Static Caption All** gives every file just the trigger word. **Add as another line** (under Overwrite) keeps each file's caption and adds the new one on a line of its own, for [several captions per picture](TRAINING.md#several-captions-per-picture). For a model that trains on clips (MiniMax H3), **Frames per clip** (Qwen3-VL only) hands the captioner 4 or 8 frames from through each clip, in order, so the caption says what happens in it (the movement, the actions, what changes), not only how one moment looks; 1 is the middle frame, as before. Pictures are captioned as before. More frames take longer and a little more memory.
 - **Add to queue** (beside Caption All) lines up an AI caption job for the training folder with the tab's settings, in the same queue as runs: queue it, then queue the run that trains on the captions, and the run waits until the captions are done. It starts at once if nothing is training. Stop holds the queue, as for a run, and a caption job that fails counts as failed. In the queue it reads **AI captions · folder**. Pick it in the pill (or **Edit** on its queue row) and the Captions tab shows its folder and settings: change them and **Save to queue** keeps them, in its place. Meanwhile the other tabs show its folder and the Training tab can't be changed or started; your own Captions tab settings are kept aside and come back when you switch away.
 - The model stays loaded between batches, so **Re-caption** on a single file is quick; **Unload Model** frees its memory, and it unloads itself before any run starts.
 - **Caption every song** (ACE-Step), **Bilingual** (adds a Chinese translation to each caption) and **Find & Replace** with a preview.

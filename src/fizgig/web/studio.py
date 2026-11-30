@@ -209,8 +209,11 @@ def _event(ev):
             where = ev.get("where")
             if where == "frank_export":          # the blend's save card says so, where the button was pressed
                 _S.update(frank_saving=None, frank_error=ev.get("msg", ""))
+            elif where == "save":                # Save repaired LoRA's card says so, not only the status line (#413)
+                _S["save_error"] = {"msg": ev.get("msg", ""), "n": _S.get("save_n", 0)}
             _S.update(error=ev.get("msg", ""), progress=None,
-                      status=("Render error: " if where == "render" else "Couldn't load: " if where == "load" else "")
+                      status=("Render error: " if where == "render" else "Couldn't load: " if where == "load"
+                              else "Couldn't save: " if where == "save" else "")
                       + ev.get("msg", ""))
             if where == "render":
                 _S["rendering"] = False
@@ -300,7 +303,8 @@ def output_path(root, kind, model, lora, word, seed, ext, when=None):
 
 def save_output(which, setup=None):
     """Save (Studio's Save original / Save tweaked, the song's Save): the render in that pane into the Studio outputs
-    folder - a clip as its mp4, a song as its WAV, a still as its PNG (a tweaked still with Studio's setup inside).
+    folder - a clip as its mp4, a song as its WAV, a still as its PNG with Studio's setup inside (the original and
+    the tweaked one alike: dropping either on Studio restores the render).
     A render already saved (by Save every render too) isn't saved again: {"already": True, "path"}."""
     import hashlib
     import shutil
@@ -329,8 +333,8 @@ def save_output(which, setup=None):
         model = fam
     out = output_path(outputs_dir(), kind, model, lora, "original" if which == "baseline" else "tweaked",
                       info.get("seed"), ext)
-    setup = setup if setup is not None else info.get("setup")
-    data = png_with_setup(src, setup) if which == "tweaked" and kind == "image" and setup else None
+    setup = info.get("setup") or setup             # the render's own setup, else the page's as Save was pressed
+    data = png_with_setup(src, setup) if kind == "image" and setup else None
     if data is not None:
         with open(out, "wb") as f:
             f.write(data)
@@ -782,7 +786,8 @@ def save(out, state, include_donor):
     with _lock:
         if _S["state"] == "ready" and not _S.get("primary"):
             raise ValueError("No LoRA is loaded: Save repaired LoRA saves a LoRA you've tweaked. Load one in Setup.")
-        _S["saved"] = None
+        _S["saved"] = _S["save_error"] = None
+        _S["save_n"] = _S.get("save_n", 0) + 1
     _send({"cmd": "save", "out": out, "state": state, "include_donor": bool(include_donor)})
 
 
@@ -1065,6 +1070,7 @@ def status():
         d["frank_saved_gb"] = _S.get("frank_saved_gb")
         d["frank_saving"] = _S.get("frank_saving")   # {"done", "total"} bytes while the new base is written
         d["frank_error"] = _S.get("frank_error") or ""
+        d["save_error"] = _S.get("save_error")
         d["frank_out"] = _S.get("frank_out") or ""
         d["same"] = bool(_S.get("same"))           # the Tweaked render on screen is the Baseline
         d["eq"] = _S.get("eq") or {}

@@ -436,7 +436,8 @@ PREF_DEFAULTS = {"lora_output_dir": "output_loras", "profiles_dir": "user_data/p
                  "studio_outputs_dir": "Studio_Outputs",
                  "runpod_stop_when_done": "0", "inference_blocks_to_swap": "Auto (detect from GPU)",
                  "inference_int8": "0" if ROCM_LAUNCH else "1", "inference_sageattention": "0", "lan_discovery": "1",
-                 "update_check": "1",
+                 "update_check": "1", "pin_block_swap": "0", "send_only_block_swap": "0", "rocm_conv_bands": "1",
+                 "rocm_miopen": "1",
                  # Choose…: the computer's own Open / folder window, or Fizgig's chooser (its buttons jump to the
                  # training and output folders). Off on Windows by default (#387), on elsewhere
                  "native_file_window": "0" if sys.platform == "win32" else "1"}
@@ -513,7 +514,7 @@ def set_folder_lora_name(folder, name):
 # the Preferences settings Reset to defaults puts back (the model files are never reset)
 SETTING_PREFS = ("lora_output_dir", "profiles_dir", "cache_dir", "studio_outputs_dir", "input_lora_dir", "input_ref_dir",
                  "inference_blocks_to_swap", "inference_int8", "inference_sageattention", "lan_discovery", "update_check",
-                 "native_file_window")
+                 "native_file_window", "pin_block_swap", "send_only_block_swap", "rocm_conv_bands", "rocm_miopen")
 
 
 def load_prefs() -> dict:
@@ -1249,7 +1250,8 @@ def _plan(family_key, values, image_folder, resume="", ft_continue=None, models=
         inference_int8=str(prefs.get("inference_int8", "")).strip() in ("1", "True", "true"),
         captioner=captioner if captioner and os.path.isfile(captioner) else "",
         caption_overrides=dict(raw_ovr) if isinstance(raw_ovr, dict) else {},
-        caption_concept=str((load_state().get("captions") or {}).get("concept") or ""))
+        caption_concept=str((load_state().get("captions") or {}).get("concept") or ""),
+        send_only_swap=str(prefs.get("send_only_block_swap", "0")).strip() in ("1", "True", "true"))
     # auto-recaption's trigger word per folder: a sub-folder's or another subject's own (the Captions tab's for it, else
     # the word its captions open with), never the training folder's
     trig = {launch.item_prefix(rel): subject_trigger(f, ext) for rel, f in launch.run_subfolders(desc, inputs)}
@@ -2315,7 +2317,8 @@ def _start_ai_captions(b):
         bool(b.get("overwrite")), clips, only=only or None, photos=photos,
         ext=captions.caption_ext(b.get("ext")), threshold=float(b.get("threshold") or 0.35),
         leave_out=str(b.get("leave_out") or ""), underscores=bool(b.get("underscores")),
-        add_line=bool(b.get("add_line")), first_line=bool(b.get("first_line")) and bool(only))
+        add_line=bool(b.get("add_line")), first_line=bool(b.get("first_line")) and bool(only),
+        clip_frames=int(b.get("clip_frames") or 1))
 
 
 def _queue_starter(item):
@@ -2680,6 +2683,35 @@ def run_prompts(out_dir, name) -> list:
     return []
 
 
+_SAMPLE_STAMP = re.compile(r"_e\d{6}_\d{2}_(\d{14})_\d+(?:_s\d{3})?\.\w+$")
+
+
+def round_prompts(sample_dir, name) -> list:
+    """The preview rounds the trainer recorded as they started ([[epoch, "YYYYmmddHHMMSS", [prompt, ...]], ...],
+    oldest first); [] for runs from before it did."""
+    try:
+        with open(os.path.join(sample_dir, f".prompts_{name}.json"), encoding="utf-8") as f:
+            data = json.load(f)
+        rounds = data.get("rounds") if isinstance(data, dict) else None
+        return [r for r in rounds if isinstance(r, list) and len(r) == 3 and isinstance(r[2], list)] \
+            if isinstance(rounds, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def picture_prompt(rounds, name, epoch, idx):
+    """The prompt a preview was made with: its epoch's round that started last at or before the picture's own time
+    stamp (in its name), or None (an older run, or a picture from before rounds were recorded)."""
+    m = _SAMPLE_STAMP.search(name or "")
+    if not m or epoch is None or idx is None:
+        return None
+    best = None
+    for e, ts, prompts in rounds:
+        if e == epoch and str(ts) <= m.group(1) and (best is None or str(ts) >= str(best[1])):
+            best = (e, ts, prompts)
+    return str(best[2][idx]) if best and 0 <= idx < len(best[2]) else None
+
+
 def epoch_prompts(sample_dir, name) -> dict:
     """The prompts each epoch's previews used, as the trainer recorded them ({"4": [prompt, ...]}); {} for runs from
     before it recorded them, which show the run's settings instead."""
@@ -2764,7 +2796,7 @@ def _media_size(path):
                 from PIL import Image
                 with Image.open(path) as im:
                     from fizgig.utils.upright import upright_size
-                    wh = list(upright_size(im))
+                    wh = list(upright_size(im, path))
             else:
                 import cv2
                 cap = cv2.VideoCapture(path)
@@ -3612,6 +3644,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"error": "bad host"}, 403)
         u = urlparse(self.path)
         path, qs = u.path, parse_qs(u.query)
+        if path.startswith("/api/") and not path.startswith("/api/app/"):
+            _page_seen[0] = time.time()          # a page is open (it asks for /api/run every 2 s)
         if path in ("/", "/index.html"):
             with open(os.path.join(STATIC_DIR, "index.html"), encoding="utf-8") as f:
                 page = f.read().replace("__FIZGIG_TOKEN__", TOKEN)
@@ -3678,6 +3712,8 @@ class Handler(BaseHTTPRequestHandler):
                               # answers), until Don't show this again
                               "sysmem_tip": sys.platform == "win32" and str(p.get("sysmem_tip_hidden") or "") != "1"
                               and _has_nvidia(),
+                              # the same tip on Preferences' Speed-ups card (Show how), hidden pop-up or not
+                              "sysmem_option": sys.platform == "win32" and _has_nvidia(),
                               "qt_disable_gpu": str(p.get("qt_disable_gpu") or "") == "1",
                               # the app window's GPU switch: Linux's (Qt WebEngine) and Windows' (WebView2) windows
                               "qt_gpu_option": sys.platform.startswith("linux") or sys.platform == "win32",
@@ -3816,8 +3852,8 @@ class Handler(BaseHTTPRequestHandler):
             dl = re.sub(r'[\\/:*?"<>|]+', "_", (qs.get("dl") or [""])[0])        # a Save / Download button
             if dl:                                    # the name the page asks for, with the file's own extension
                 dl = os.path.splitext(dl)[0] + os.path.splitext(p)[1]
-            if dl and (qs.get("which") or [""])[0] == "tweaked" and _STUDIO_DL_SETUP:
-                # Download tweaked: the setup on the page when it was pressed, inside the PNG (drop it on Studio)
+            if dl and (qs.get("which") or [""])[0] in ("baseline", "tweaked") and _STUDIO_DL_SETUP:
+                # Save on another device: the setup on the page when it was pressed, inside the PNG (drop it on Studio)
                 png = studio.png_with_setup(p, _STUDIO_DL_SETUP[0])
                 if png is not None:
                     return self._send(200, png, "image/png",
@@ -3866,7 +3902,14 @@ class Handler(BaseHTTPRequestHandler):
                               "out_dir": out_dir or default_output_dir()})
         if path == "/api/royale/scan":
             from fizgig.web import royale
-            return self.json(royale.scan((qs.get("folder") or [""])[0]))
+            folder = (qs.get("folder") or [""])[0]
+            r = royale.scan(folder)
+            starred = royale.starred_items(folder, r["items"], sample_info) if r["items"] else []
+            r["starred"] = [label for label, _p in starred]              # #401: the epochs starred in the Samples gallery
+            if starred:
+                r["summary"] += (f" {len(starred)} starred in the Samples gallery "
+                                 f"({', '.join(str(x) for x in r['starred'][:12])}{'...' if len(starred) > 12 else ''}).")
+            return self.json(r)
         if path == "/api/royale/status":
             return self.json(studio.royale_status())
         if path == "/api/royale/travel/status":
@@ -4075,6 +4118,14 @@ class Handler(BaseHTTPRequestHandler):
                               "images": [{**im, "path": pics.get(im["key"], ""), "queued": im["key"] in queued,
                                           "applied": (applied.get(im["key"]) or [{}])[-1].get("epoch")}
                                          for im in res["images"]]})
+        if path == "/api/captions/loss":             # the Captions tab's cards: each picture's loss-watch verdict
+            from fizgig.web import image_loss
+            folder = (qs.get("folder") or [""])[0]
+
+            def _has_watch(r):
+                d = get_family(r.get("family") or "")
+                return d is not None and getattr(d, "loss_watch", False)
+            return self.json(image_loss.folder_verdicts(history.runs()[:200], folder, _has_watch) or {"items": {}})
         if path == "/api/runs/train_maps":           # one run's training maps (training/train_maps.py), by epoch
             from fizgig.training import train_maps
             from fizgig.web import image_loss
@@ -4093,9 +4144,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/runs/caption":              # one training image's caption, for the per-image editor
             from fizgig.web import image_loss
             run = history.get((qs.get("id") or [""])[0]) or {}
-            text, ok = image_loss.read_caption(run, (qs.get("key") or [""])[0],
-                                               captions.caption_ext((qs.get("ext") or [""])[0]))
-            return self.json({"caption": text, "folder_ok": ok})
+            key = (qs.get("key") or [""])[0]
+            text, ok = image_loss.read_caption(run, key, captions.caption_ext((qs.get("ext") or [""])[0]))
+            # yours from before auto-recaption, while the file holds the AI's caption (#244): offered back
+            return self.json({"caption": text, "folder_ok": ok, "before": image_loss.caption_before(run, key, text)})
         if path == "/api/about":                     # ?check=1: look for a newer release again (the About box's)
             from fizgig.web import update_check
             if (qs.get("check") or [""])[0] == "1":
@@ -4345,6 +4397,11 @@ class Handler(BaseHTTPRequestHandler):
         for it in out:
             it["starred"] = it["name"] in starred
         by_epoch = epoch_prompts(folder, run) if run else {}
+        rounds = round_prompts(folder, run) if run else []
+        for it in out:                       # each picture's own prompt, as its round recorded it before rendering
+            p = picture_prompt(rounds, it.get("name"), it.get("epoch"), it.get("idx")) if rounds else None
+            if p is not None:
+                it["prompt"] = p
         try:
             with open(os.path.join(folder, f".previews_{run}.json"), encoding="utf-8") as f:
                 mode = json.load(f) if run else None
@@ -4497,7 +4554,10 @@ class Handler(BaseHTTPRequestHandler):
                         of = int(str(vals.get("MAX_TRAIN_EPOCHS") or "0").strip())
                     except ValueError:
                         of = 0
-                return self.json({"training": busy, "lora": lora, "saved": saved, "of": of, "queued": queued})
+                # page_age: seconds since a page last asked for anything (None: none yet), for a window that gave
+                # way to the browser - it stops the server once the browser is closed and nothing trains (#406)
+                return self.json({"training": busy, "lora": lora, "saved": saved, "of": of, "queued": queued,
+                                  "page_age": round(time.time() - _page_seen[0], 1) if _page_seen[0] else None})
             if busy:                              # cut off by quitting: offered again at the next start
                 with _lock:
                     cut = str(_run.get("history_id") or "")
@@ -5113,6 +5173,7 @@ class Handler(BaseHTTPRequestHandler):
                 if "inference_int8" in ch:
                     ch["inference_int8"] = "1" if ch["inference_int8"] in (True, "1", 1) else "0"
                 for k in ("lan_discovery", "update_check", "qt_disable_gpu", "inference_sageattention", "native_file_window",
+                          "pin_block_swap", "send_only_block_swap", "rocm_conv_bands", "rocm_miopen",
                           *(k for k in ch if k in autosave_keys)):
                     if k in ch:
                         ch[k] = "1" if ch[k] in (True, "1", 1) else "0"
@@ -5180,11 +5241,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json(_start_ai_captions(b))
             if path == "/api/studio/save_output":
                 # Save original / tweaked (and the song's Save): straight into Preferences' Studio outputs folder,
-                # no Save window; a tweaked still keeps the setup the page sent just before (download_setup)
+                # no Save window; a still keeps its render's setup, else the one the page sent just before
+                # (download_setup)
                 which = str(b.get("which") or "")
                 try:
-                    r = studio.save_output(which, _STUDIO_DL_SETUP[0] if which == "tweaked" and _STUDIO_DL_SETUP
-                                           else None)
+                    r = studio.save_output(which, _STUDIO_DL_SETUP[0] if _STUDIO_DL_SETUP else None)
                 except (ValueError, OSError) as e:
                     return self.json({"error": f"Couldn't save: {e}"})
                 r["name"] = os.path.basename(r["path"])
@@ -5308,6 +5369,8 @@ class Handler(BaseHTTPRequestHandler):
                 from fizgig.dataset import sammask
                 sammask.download(user_data.MODELS_DIR)
                 return self.json({"ok": True, "sam": _sam_info()})
+            if path == "/api/masks/stop":          # Make masks' Stop (asked twice on the page)
+                return self.json(prep_jobs.stop_masks())
             if path == "/api/masks/edit/sam_click":  # the mask editor: the object SAM 3.1 finds where you clicked
                 from fizgig.web import mask_edit
                 import base64
@@ -5350,7 +5413,21 @@ class Handler(BaseHTTPRequestHandler):
                     pics.append({"name": name, "cover": round(cover, 3),
                                  "src": "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()})
                 return self.json({"ok": True, "pictures": pics, "fresh": fresh, "of": len(sammask.pictures(folder))})
-            if path in ("/api/prep/run", "/api/look/scan", "/api/look/move", "/api/masks/make", "/api/masks/edit/save"):
+            if path == "/api/dupes/status":           # the duplicate groups at a strictness (re-grouped, not re-scanned)
+                try:
+                    return self.json(prep_jobs.dupes_status(str(b.get("folder") or ""), b.get("strictness", 4),
+                                                            b.get("offset") or 0))
+                except ValueError as e:
+                    return self.json({"error": str(e)}, 400)
+            if path == "/api/masks/edit/save":  # allowed while training: written atomically, a running run reads it
+                from fizgig.web import mask_edit  # the next time that picture comes up (masks.load_mask checks mtime)
+                try:
+                    return self.json(mask_edit.save(str(b.get("folder") or ""), str(b.get("name") or ""),
+                                                    str(b.get("png") or "")))
+                except ValueError as e:
+                    return self.json({"error": str(e)}, 400)
+            if path in ("/api/prep/run", "/api/look/scan", "/api/look/move", "/api/masks/make", "/api/dupes/scan",
+                        "/api/dupes/move"):
                 folder = str(b.get("folder") or "")
                 norm = lambda p: os.path.normcase(os.path.abspath(p or "."))
                 with _lock:
@@ -5366,12 +5443,15 @@ class Handler(BaseHTTPRequestHandler):
                                                          b.get("padding") or 20, bool(b.get("replace")),
                                                          bool(b.get("crops_only")),
                                                          _min_face(b.get("min_face"))))
+                    if path == "/api/dupes/scan":
+                        return self.json(prep_jobs.dupes_scan(folder))
+                    if path == "/api/dupes/move":
+                        return self.json(prep_jobs.dupes_move(folder, b.get("paths") or [],
+                                                              captions.caption_ext(b.get("ext")),
+                                                              int(b.get("strictness", 16))))
                     if path == "/api/look/scan":
                         captions.unload()
                         return self.json(prep_jobs.look_scan(folder, b.get("baselines") or []))
-                    if path == "/api/masks/edit/save":
-                        from fizgig.web import mask_edit
-                        return self.json(mask_edit.save(folder, str(b.get("name") or ""), str(b.get("png") or "")))
                     if path == "/api/masks/make":
                         captions.unload()
                         sam = None
@@ -5461,7 +5541,11 @@ class Handler(BaseHTTPRequestHandler):
                 from fizgig.web import royale
                 fams = {d.key: d for d in royale.families()}
                 scan = royale.scan(str(b.get("folder") or "").strip())
-                items = royale.pick(scan["items"], b.get("max") or "12", b.get("from"), b.get("to"))
+                if royale.is_starred(b.get("max")):        # #401: only the epochs starred in the Samples gallery
+                    items = royale.epoch_range(royale.starred_or_say(str(b.get("folder") or "").strip(), scan["items"],
+                                                                     sample_info), b.get("from"), b.get("to"))
+                else:
+                    items = royale.pick(scan["items"], b.get("max") or "12", b.get("from"), b.get("to"))
                 if not items:
                     raise ValueError("No checkpoints found - pick a folder with trained LoRAs.")
                 prompt = str(b.get("prompt") or "").strip()
@@ -5517,12 +5601,18 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError("Enter at least one prompt - each line becomes a row of the sheet.")
                     sheet_mode = str(b.get("sheet_mode") or "Without / with LoRA")
                     if sheet_mode == "Every epoch":
-                        cols = [[l, pth] for l, pth, _png in rendered if os.path.isfile(pth)]
-                        if not cols:
-                            raise ValueError('"Every epoch" reuses the epochs from the render at the top of this tab: '
-                                             'pick the training folder and Render epochs first (or use "Without / '
-                                             'with LoRA", which needs no epoch render).')
-                        cols = royale.pick_columns(cols, b.get("epochs"))
+                        folder = str(b.get("folder") or "").strip()
+                        run_items = (royale.scan(folder)["items"] if not single and folder and os.path.isdir(folder)
+                                     else [])
+                        if royale.is_starred(b.get("epochs")):      # #401: a column per starred epoch
+                            if not run_items:
+                                raise ValueError("Pick the training folder at the top of this tab: the starred epochs "
+                                                 "come from its Samples gallery.")
+                            cols = [list(c) for c in royale.starred_or_say(folder, run_items, sample_info)]
+                        else:
+                            cols = [list(c) for c in royale.sheet_columns(
+                                [[l, pth] for l, pth, _png in rendered if os.path.isfile(pth)],
+                                [[l, pth] for l, pth in run_items if os.path.isfile(pth)], b.get("epochs"))]
                     else:
                         if not lpath or not os.path.isfile(lpath):
                             raise ValueError("Pick a LoRA file (Single LoRA), or render epochs and slide to the one "
@@ -5737,7 +5827,20 @@ class Handler(BaseHTTPRequestHandler):
                 from fizgig.dataset import detail_crops
                 if detail_crops.is_crop_dir(folder):        # a detail crop: the same caption at its other sizes
                     detail_crops.share_captions(detail_crops.root_of(folder), ext)
-                return self.json({"ok": True})
+                # a run training on this folder: the edit is queued too, so it trains from the next epoch (the
+                # trainer re-encodes it at the boundary, as an edit from the run's per-image loss view does)
+                queued = ""
+                if str(text).strip():
+                    from fizgig.web import image_loss
+                    run = image_loss.live_run_on(history.runs()[:50], folder)
+                    d = get_family((run or {}).get("family") or "")
+                    if run and d is not None and getattr(d, "loss_watch", False):
+                        try:
+                            image_loss.queue_caption(run, image_loss.folder_key(run, folder, name), text)
+                            queued = run.get("lora") or "the run"
+                        except ValueError as e:
+                            return self.json({"ok": True, "queue_error": str(e)})
+                return self.json({"ok": True, "queued": queued})
         except ValueError as e:
             return self.json({"error": str(e)}, 400)
         return self.json({"error": "not found"}, 404)
@@ -5946,6 +6049,7 @@ def _maps_has(output_dir, lora):
 _RESTART = [False]
 _SWITCH = [False]
 _SRV = [None]
+_page_seen = [0.0]                  # when a page last asked for anything (0: none yet); /api/app/busy's page_age
 
 
 def shutdown_for_switch():

@@ -379,6 +379,14 @@ class FamilyDescription:
     # chain - each frame also edits the previous frame's clean latent (LoRA Royale's sequential reference); the
     # original Klein engine's _build_ref_tokens. Shows the Strength boxes and the Sequential reference ticks
     reference_strength: bool = False
+    # with reference_strength: the Strength box sets how clean the model is told its reference is (MiniMax H3 Image:
+    # the noise its reference rows carry and the timestep they sit at) instead of scaling the reference's latents -
+    # the workbench passes it to generate as the option ref_strength (1 = as the model takes a reference, 0 = left out)
+    reference_strength_noise: bool = False
+    # an edit family's workbench reference keeps its own shape at Studio's (and Royale's) Reference MP, each side a
+    # multiple of this many pixels: every edit model packs a reference as tokens of its own size (Klein, Flux 3,
+    # Qwen Image, Fibo 2, MiniMax H3 Image). 32 suits them all (16x VAEs with 2 x 2 patches need it)
+    reference_grid: int = 32
     # the Extract tab's presets: (name, ((block id, multiplier), ...)) - the blocks kept and the scale each is
     # extracted at; an empty block list = every block. The tab adds Custom (a block pick). () = all blocks only
     extract_presets: tuple = ()
@@ -701,6 +709,8 @@ class FamilyDescription:
     # the text cache's padding is dropped before every step (only the tokens its <name>__attention_mask marks are
     # used, in order), so a training share can send it trimmed to those and pad it back on the helper (Krea 2: 512
     # tokens kept, ~80 used - 31.5 MB a caption trimmed to ~5 MB)
+    # - and its text cache is written that way on disk too, padded back as it loads
+    # (dataset/compact_text.py)
     text_cache_trim: bool = False
     workbench_follows_samples: bool = False   # Repair Studio / Royale previews take the Samples tab's steps,
     #                                   CFG, negative prompt and turbo strength (else the family's fixed preview recipe)
@@ -812,6 +822,8 @@ class FamilyDescription:
         import importlib
         from fizgig.utils.gpu_backend import fix_rocm_sdpa_masks
         fix_rocm_sdpa_masks()          # AMD: before any model attends (#341, #343); no-op on NVIDIA
+        from fizgig.modules import rocm_conv
+        rocm_conv.install()            # AMD: VAE-sized convolutions in bands of rows (#404); no-op on NVIDIA
         mod, _, cls = self.driver.partition(":")
         drv = getattr(importlib.import_module(mod), cls)()
         drv.description = self

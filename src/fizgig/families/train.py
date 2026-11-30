@@ -64,7 +64,7 @@ from fizgig.families.lora import FamilyLoRA  # noqa: E402
 from fizgig.families.registry import get as get_family  # noqa: E402
 from fizgig.training.adaptive_lr import AdaptiveLR  # noqa: E402
 from fizgig.training.resume_lr import resume_lr  # noqa: E402
-from fizgig.training.metadata import (build_metadata, latest_sample_image, refresh_checkpoint_thumbnail,  # noqa: E402
+from fizgig.training.metadata import (build_metadata, training_metadata, bucket_resolutions, latest_sample_image, refresh_checkpoint_thumbnail,  # noqa: E402
                                       resolve_title, sample_for_epoch, thumbnail_data_uri)
 from fizgig.training.train_utils import LossRecorder, prune_state_dirs, validate_output_name  # noqa: E402
 from fizgig.training.step_log import StepLog, take_request  # noqa: E402
@@ -286,6 +286,31 @@ def _record_prompts(sample_dir, output_name, epoch, prompts):
         data = {}
     data[str(epoch)] = [str(p) for p in prompts]
     try:
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(path + ".tmp", path)
+    except OSError as e:
+        logger.warning(f"[sample] could not record the preview prompts ({e})")
+
+
+def _record_round(sample_dir, output_name, epoch, prompts):
+    """A preview round's prompts, written BEFORE it renders (the same .prompts_<name>.json, under "rounds":
+    [[epoch, start "YYYYmmddHHMMSS", [prompt, ...]], ...]): each picture's name carries its round's start time, so the
+    gallery shows the prompts that picture was made with - a Sample now and the epoch's own previews share an epoch
+    number, and the per-epoch record is only written after the pictures appear."""
+    path = os.path.join(sample_dir, f".prompts_{output_name}.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            data = {}
+    except (OSError, ValueError):
+        data = {}
+    rounds = data.get("rounds") if isinstance(data.get("rounds"), list) else []
+    rounds.append([int(epoch), datetime.datetime.now().strftime("%Y%m%d%H%M%S"), [str(p) for p in prompts]])
+    data["rounds"] = rounds[-500:]
+    try:
+        os.makedirs(sample_dir, exist_ok=True)
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(data, f)
         os.replace(path + ".tmp", path)
@@ -697,8 +722,8 @@ def _dop_path(te_path):
 
 def _load_dop_cond(path):
     """A DOP text encoding from its file, batched as the loader batches the cache."""
-    from safetensors.torch import load_file
-    return {k[len("cond__"):]: v[None] for k, v in load_file(path).items() if k.startswith("cond__")}
+    from fizgig.dataset import compact_text
+    return {k[len("cond__"):]: v[None] for k, v in compact_text.load(path).items() if k.startswith("cond__")}
 
 
 def _dop_step(driver, dit, net, latents, cond, gen, *, weight, min_t, max_t, accum, swapped=False):
@@ -1194,6 +1219,7 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                  training_maps=False, training_maps_images=3,
                  trigger_word=None, trigger_position="start", recaption_triggers=None, recaption_instruction=None,
                  recaption_instruction_detailed=None, recaption_task=None, recaption_task_detailed=None,
+                 recaption_revise=False,
                  captioner=None, finetune=False, ft_rotations=10, ft_save_every_rotations=1, ft_rotate_every=1, ft_max_parts=0,
                  ft_start_window=0,
                  ft_epochs_done=0, ft_fused_backward=False, reg_lr_multiplier=0.2, reg_per_epoch=0, folder_repeats=None, multi_caption=False,
@@ -1202,10 +1228,11 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                  dop=False, dop_trigger=None, dop_class="", dop_weight=1.0, dop_every=1, dop_ft_samples=8,
                  lr_boost=None, share_worker=None, masked_training=False, mask_floor=0.1, mask_prior=0.0, face_weight=1.0, face_area="face", face_cycle="1:0", face_until="0:0",
                  caption_dropout=0.0, stage_dataset_config=None, stage_until=0.3, stage_blend=0.1,
-                 batch_size_auto=False):
+                 batch_size_auto=False, send_only_swap=False):
     desc = get_family(family)
     if desc is None or not desc.training_ready:
         raise RuntimeError(f"unknown or untrainable family {family!r}")
+    _meta_t0 = time.time()                     # the saved LoRA's training time (training_metadata)
     validate_output_name(output_name)          # before any model loads, not at the first save an epoch in (#70)
     # none given: a LoRA trains with AdamW, a fine-tune with Adafactor (#312)
     ft_optimizer_type, optimizer_type = optimizer_type or "adafactor", optimizer_type or "adamw"
@@ -1360,6 +1387,9 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                 raise RuntimeError(f"{desc.display_name} has no masked training - drop --masked_training")
             from fizgig.dataset.image_dataset import ImageDataset
             ImageDataset.loss_masks = True      # each still with a photo-masklabel.png gets its mask (dataset/masks.py)
+        if desc.masked_training:
+            from fizgig.dataset.image_dataset import ImageDataset
+            ImageDataset.side_by_side_masks = True     # LoRA Isolation's side-by-sides: the stranger's background out (#407)
         if face_on:
             from fizgig.dataset.image_dataset import ImageDataset
             ImageDataset.face_boost = float(face_weight)     # each still's largest face as an oval (Boost the face)
@@ -1378,6 +1408,12 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                              for b in ds.batch_manager.buckets.values() for it in b if getattr(it, "mask_path", None)})
         logger.info(f"[masks] masked training: {masked_images} picture(s) with a mask, outside the mask counts "
                     f"x{float(mask_floor):g}")
+    from fizgig.dataset.image_dataset import side_by_side
+    sbs_masked = sum(1 for ds in group.datasets for b in ds.batch_manager.buckets.values() for it in b
+                     if getattr(it, "mask_path", None) and side_by_side(it.item_key))
+    if sbs_masked:
+        logger.info(f"[masks] LoRA Isolation: {sbs_masked} side-by-side picture(s): the stranger's background counts "
+                    f"x0, whatever the masked-training setting")
     mask_prior = float(mask_prior or 0.0) if masked_training else 0.0
     if mask_prior and (slider or finetune):
         logger.info("[masks] keeping the model's own picture outside the mask needs a LoRA to switch off (not a "
@@ -1432,8 +1468,11 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
         return total, out
 
     def _loss_mask(batch):
-        """The step's per-cell loss weights (masked training), or None: a picture without a mask trains as normal."""
-        m = batch.get("loss_mask") if masked_training else None
+        """The step's per-cell loss weights (masked training), or None: a picture without a mask trains as normal.
+        LoRA Isolation's side-by-sides weigh by their masks at floor 0 whatever the run's setting (#407)."""
+        from fizgig.dataset.image_dataset import side_by_side
+        sbs = [side_by_side(k) for k in batch.get("item_keys") or []]
+        m = batch.get("loss_mask") if masked_training or any(sbs) else None
         if face_on and any(_face_end) and _face_cyc[1] > 0 and not face_phase["ended"]:
             # with --face_until, the cycle runs in steps: the window (epoch E or step S, the sooner) splits into E
             # equal blocks (12 if no epoch is given) - an epoch each when they fit, so a big dataset whose S steps
@@ -1458,8 +1497,12 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
             f = None
         if m is None and f is None:
             return None
-        from fizgig.dataset.masks import mask_weight
-        w = mask_weight(m.to(device).float(), mask_floor) if m is not None else None
+        from fizgig.dataset.masks import mask_weight, weights_with_side_by_sides
+        w = None
+        if m is not None and torch.is_tensor(m) and any(sbs) and len(sbs) == m.shape[0]:
+            w = weights_with_side_by_sides(m.to(device).float(), sbs, mask_floor, masked_training)
+        elif m is not None:
+            w = mask_weight(m.to(device).float(), mask_floor)
         if f is not None:                    # the face: x face_weight over its oval (0 = not at all), on top of the mask
             f = 1.0 + (float(face_weight) - 1.0) * f.to(device).float()
             w = f if w is None else w * f
@@ -1851,7 +1894,21 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
 
     # ---- model ----------------------------------------------------------------------------------
     logger.info(f"Loading {desc.display_name} DiT ({precision}) from {dit_path}")
-    dit, swapped = quant.load_base(driver, dit_path, device, precision, blocks_to_swap)
+    send_only = False
+    if send_only_swap:
+        if finetune:
+            logger.info("[block swap] send-only off: fine-tune trains base weights - classic swap")
+        elif precision == "nf4":
+            pass
+        elif not gradient_checkpointing:
+            logger.info("[block swap] send-only off: gradient checkpointing is off this run - classic swap")
+        elif gc_off_blocks:
+            logger.info(f"[block swap] send-only off: {gc_off_blocks} block(s) run un-checkpointed - classic swap")
+        elif 0 < int(blocks_to_swap or 0) < 4:
+            logger.info(f"[block swap] Faster block swap is off for this run: only {blocks_to_swap} blocks swapped (it helps from 4)")
+        elif int(blocks_to_swap or 0) > 0:
+            send_only = True
+    dit, swapped = quant.load_base(driver, dit_path, device, precision, blocks_to_swap, send_only=send_only)
     if gradient_checkpointing:
         driver.enable_gradient_checkpointing(dit, True)
         dit.gc_off_blocks = gc_off_blocks       # the compiled blocks / H3's loop leave the last ones un-checkpointed
@@ -2102,7 +2159,8 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                   recaption_triggers=json.loads(recaption_triggers) if recaption_triggers else None,
                   recaption_instruction=recaption_instruction,
                   recaption_instruction_detailed=recaption_instruction_detailed, captioner_path=captioner,
-                  recaption_task=recaption_task, recaption_task_detailed=recaption_task_detailed)
+                  recaption_task=recaption_task, recaption_task_detailed=recaption_task_detailed,
+                  recaption_revise=recaption_revise)
     # Gradient accumulation (Krea 2's rule): N micro-batches average into one update - each loss is divided by N, the
     # optimizer steps every N and at every epoch end (a partial group is flushed), so updates per epoch are
     # ceil(steps / N) and the schedule runs in those updates. Sliders already backpropagate two poles per step: 1.
@@ -2237,6 +2295,46 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
             if any(_face_end):
                 md["ss_face_until"] = f"{_face_end[0]}:{_face_end[1]}"
         md.update(driver.run_metadata())
+        try:                                 # the training recipe (training_metadata): names only, never paths
+            try:
+                _lr = float(optimizer.param_groups[0]["lr"])
+            except Exception:
+                _lr = None
+            _ds = [d for d in getattr(group, "datasets", []) or []]
+            _reso = getattr(_ds[0], "resolution", None) if _ds else None
+            _spec = {
+                "family": desc.key, "finetune": bool(finetune),
+                "network": {"type": network_type, "rank": int(network_dim), "alpha": float(network_alpha),
+                            "lokr_factor": int(lokr_factor) if network_type == "lokr" else None},
+                "optimizer": {"type": str(optimizer_type), "learning_rate": float(learning_rate),
+                              "adaptive_lr": bool(adaptive_lr),
+                              "adaptive_lr_min": float(adaptive_lr_min) if adaptive_lr else None,
+                              "adaptive_lr_max": float(adaptive_lr_max) if adaptive_lr else None,
+                              "max_grad_norm": float(max_grad_norm), "ema_decay": float(ema_decay or 0.0)},
+                "schedule": {"minimum_timestep": float(min_timestep), "maximum_timestep": float(max_timestep),
+                             "caption_dropout": float(caption_dropout or 0.0)},
+                "memory": {"base_precision": str(precision), "blocks_to_swap": int(blocks_to_swap or 0),
+                           "send_only_swap": bool(send_only_swap)},
+                "training_features": {
+                    "masked_training": bool(masked_training), "face_boost": bool(face_on),
+                    "dop": bool(dop), "training_maps": bool(training_maps), "slider": bool(slider),
+                    "loss_watch": bool(log_per_image_loss), "per_image_lr": bool(per_image_lr),
+                    "auto_recaption": bool(auto_recaption), "multi_caption": bool(multi_caption),
+                    "folder_repeats": bool(folder_repeats), "regularisation_images": len(reg_keys or ()),
+                    "context_lora": bool(context_lora_path), "train_blocks": bool(train_blocks),
+                },
+            }
+            for k, v in training_metadata(
+                    seed=seed, batch_size=bsz, grad_accum=accum, epochs=max_train_epochs, epoch=epoch,
+                    steps=epoch * steps_per_epoch if epoch else None, steps_per_epoch=steps_per_epoch,
+                    max_steps=steps_per_epoch * max_train_epochs,
+                    num_images=getattr(group, "num_train_items", None), scheduler=lr_scheduler,
+                    warmup_steps=lr_warmup_steps, resolution=_reso, buckets=bucket_resolutions(_ds),
+                    mixed_precision="bf16", base_precision=precision, base_model=dit_path, datasets=_ds,
+                    current_lr=_lr, training_spec=_spec, started_at=_meta_t0).items():
+                md.setdefault(k, v)          # an existing key (ours or the family's) is never replaced
+        except Exception:                    # never in the way of a save
+            logger.debug("[save] training facts left out of the metadata", exc_info=True)
         return md
 
     def save_lora(path, epoch):
@@ -2341,6 +2439,7 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
             logger.warning(f"[sample] CFG {cfg_now:g} needs a negative prompt this run did not encode - this preview "
                            "renders at CFG 1")
             cfg_now = 1.0
+        _record_round(sample_dir, output_name, epoch, prompts)   # before any picture of this round appears
         nonlocal ckpt_previews
         on_ck = ckpt_previews is not None
         if ov and ov.get("checkpoint") is not None and not slider and encoded is not None:
@@ -2790,6 +2889,17 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
             return float(ftr.fused.lr) * float(ftr.fused.scale)
         return float(learning_rate)
 
+    log_rate = [None]
+
+    def _log_rate(step):
+        """The loss log's rate for a step: read fresh, except from an optimizer that averages its rate over its
+        weights on the GPU (Automagic v3's get_avg_learning_rate - a wait for the GPU, #221): read every 20th step,
+        the last reading written in between."""
+        if (log_rate[0] is None or step % 20 == 0
+                or not callable(getattr(optimizer, "get_avg_learning_rate", None))):
+            log_rate[0] = _step_rate()
+        return log_rate[0]
+
     def _later(fn, **vals):
         """Call fn(**vals as Python numbers / lists) one step from now, without waiting for the GPU now."""
         cpu = {k: (v.detach().to("cpu", non_blocking=True) if torch.is_tensor(v) and v.is_cuda else v)
@@ -3196,6 +3306,8 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
                                                        **({"refs": refs} if refs else {}),
                                                        **({"loss_mask": _lm} if _lm is not None else {}),
                                                        **({"prior": prior} if prior is not None and _lm is not None
+                                                          and not any(side_by_side(k) for k in
+                                                                      batch.get("item_keys") or [])
                                                           else {}))
                 if "lr_mult" in _info and lr_acc:
                     lr_acc[-1] *= _info["lr_mult"]     # where the step landed (the H3 noise-band LR)
@@ -3241,8 +3353,7 @@ def train_family(family, dit_path, dataset_config, output_dir, output_name, *, n
 
             def _rec(lv, per=None, _e=epoch, _i=i, _g=global_step, _keys=batch.get("item_keys"), _ts=_info.get("ts"),
                      _t=_info.get("t", 0.5), _kept=(_kept if not slider and _many and _wb is not None else None),
-                     _rate=(None if global_step % 20 else      # the rate now and then (Automagic's averages it)
-                            _step_rate())):
+                     _rate=_log_rate(global_step)):
                 recorder.add(epoch=_e, step=_i, loss=lv)
                 steplog.add(step_off + _g, _e + 1 + (ftr.epochs_done if ftr is not None else 0), lv, _rate,
                             automagic4_braked(optimizer) if _rate is not None else None)
@@ -3409,6 +3520,8 @@ def setup_parser():
                    help="base precision: bf16, int8 (8-bit, int8 matmuls), nf4 (4-bit) or auto (fits free VRAM)")
     p.add_argument("--blocks_to_swap", type=int, default=0,
                    help="blocks streamed between CPU and GPU (not with nf4); -1 = as few as fit free VRAM")
+    p.add_argument("--send_only_swap", action="store_true", default=False,
+                   help="stream frozen base weights host -> device into a ring buffer without copying back")
     p.add_argument("--network_dim", type=int, default=32)
     p.add_argument("--network_type", default="lora", choices=("lora", "lokr"))
     p.add_argument("--preview_lora", default=None,
@@ -3431,6 +3544,8 @@ def setup_parser():
     p.add_argument("--recaption_instruction_detailed", default=None)
     p.add_argument("--recaption_task", default=None, help="the first try's Captions tab task, for the log")
     p.add_argument("--recaption_task_detailed", default=None, help="the second try's Captions tab task, for the log")
+    p.add_argument("--recaption_revise", action="store_true",
+                   help="auto-recaption's first try corrects the picture's caption instead of writing a new one (#244; the GUI sends it by default)")
     p.add_argument("--captioner", default=None,
                    help="auto-recaption's captioner: the Krea 2 Qwen3-VL-4B text encoder file (as the Captions tab)")
     p.add_argument("--lokr_factor", type=int, default=8, help="LoKR only: w1 is about factor x factor")
@@ -3624,7 +3739,7 @@ def main():
         prompts = [""]          # a reference alone: 'generate from this picture'
     train_family(
         a.family, a.dit, a.dataset_config, a.output_dir, a.output_name, precision=a.precision,
-        blocks_to_swap=a.blocks_to_swap, speed_lora_strength=a.speed_lora_strength, network_type=a.network_type, lokr_factor=a.lokr_factor,
+        blocks_to_swap=a.blocks_to_swap, send_only_swap=a.send_only_swap, speed_lora_strength=a.speed_lora_strength, network_type=a.network_type, lokr_factor=a.lokr_factor,
         log_per_image_loss=a.log_per_image_loss, per_image_lr=a.per_image_lr, auto_recaption=a.auto_recaption,
         training_maps=a.training_maps, training_maps_images=a.training_maps_images,
         warmup_look_outliers=a.warmup_look_outliers, trigger_word=a.trigger_word, trigger_position=a.trigger_position,
@@ -3632,6 +3747,7 @@ def main():
         recaption_instruction=a.recaption_instruction,
         recaption_instruction_detailed=a.recaption_instruction_detailed, captioner=a.captioner,
         recaption_task=a.recaption_task, recaption_task_detailed=a.recaption_task_detailed,
+        recaption_revise=a.recaption_revise,
         network_dim=a.network_dim, network_alpha=a.network_alpha, learning_rate=a.learning_rate,
         max_train_epochs=a.max_train_epochs, save_every_n_epochs=a.save_every_n_epochs,
         save_until_epoch=a.save_until_epoch, save_every_n_epochs_after=a.save_every_n_epochs_after, save_state=a.save_state,

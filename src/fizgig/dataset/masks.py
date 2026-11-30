@@ -9,6 +9,17 @@ load_mask brings a mask onto a cached latent's grid with the crop the picture go
 resize_image_to_bucket, the same original size and bucket), so it is read at train time and never cached: editing a
 mask needs no re-encode."""
 import os
+import threading
+
+STOP = threading.Event()         # Make masks' Stop: the folder loops finish the current picture, then end
+
+
+def stop_here(i, total, counts):
+    """Before picture i (1-based) of total: True when Stop was pressed - counts["stopped"] = (done, total)."""
+    if STOP.is_set():
+        counts["stopped"] = (i - 1, total)
+        return True
+    return False
 
 MASK_SUFFIX = "-masklabel"
 _EXTS = (".png", ".webp", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
@@ -68,6 +79,16 @@ def mask_weight(m, floor):
     """A mask in [0, 1] -> the loss weight: never below the floor, 1 where it's white - OneTrainer's clamp, so a mask
     made there weights exactly as it did there."""
     return m.clamp(min=float(floor), max=1.0)
+
+
+def weights_with_side_by_sides(m, sbs, floor, masked_training):
+    """A batch's loss weights when it holds LoRA Isolation's side-by-sides (sbs: one bool per picture): theirs at floor
+    0, so the stranger's background counts nothing (#407); the others at the run's floor when it trains masked, else whole (their
+    mask is all ones then). m: (B, ...) masks in [0, 1]."""
+    import torch
+    fl = torch.tensor([0.0 if s else (float(floor) if masked_training else 1.0) for s in sbs],
+                      device=m.device, dtype=m.dtype).view(-1, *([1] * (m.dim() - 1)))
+    return torch.maximum(m, fl).clamp(max=1.0)
 
 
 MIN_COVER = 0.01        # a mask with less white than this (an all-black one) leaves nothing to train on: not used

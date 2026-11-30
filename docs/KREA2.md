@@ -2,7 +2,7 @@
 
 [← Back to the README](../README.md)
 
-Krea 2 is a from-scratch native port: 12.9B single-stream MMDiT, Qwen-Image VAE, Qwen3-VL-4B text encoder. Train on the **RAW model**; previews render on the training model itself with the official Turbo LoRA (auto-downloads) applied for the render only. Pick Krea 2 from the **Base Model selector** on the Training tab and the **✨ Krea 2 Ultra Fast (rank 8, adaptive LR)** preset applies on your first visit; the other built-in presets, including **✨ Krea 2 Standard (rank 32, full model)** and **✨ Krea 2 Style (rank 16, gentle LR)**, are in Load Preset.
+Krea 2 is a from-scratch native port: 12.9B single-stream MMDiT, Qwen-Image VAE, Qwen3-VL-4B text encoder. Train on the **RAW model**; previews render on the training model itself with the official Turbo LoRA (auto-downloads) applied for the render only. Pick Krea 2 from the **Base Model selector** on the Training tab and the **✨ Krea 2 Ultra Fast (rank 8, adaptive LR)** preset applies on your first visit; the other built-in presets, including **✨ Krea 2 Standard (rank 32, full model)** and **✨ Krea 2 Style (rank 16, 5e-5)** (CAME at a fixed rate), are in Load Preset.
 
 ## What works
 
@@ -20,6 +20,8 @@ Output is ComfyUI-ready.
 
 Users train full Krea 2 LoRAs on 8 GB with everything on **Auto** and batch size 1. Auto reads your *free* VRAM and picks INT8 or NF4 plus the right block swap — the console explains its choice. On longer runs the transformer blocks **torch.compile** automatically for roughly 2× faster steps.
 
+LoRA runs with block swap can go faster with **Preferences → Speed-ups for your graphics card → Faster block swap (send-only)**: the base model never changes while a LoRA trains, so each swapped block is only copied to the card and never copied back. Same VRAM, same results; 1.5x on an RTX 5090 with 16 blocks swapped, about the same on a 16 GB laptop RTX 4090, so compare the s/step in the log. Off by default; it stays off for fine-tunes, NF4 and runs with fewer than 4 blocks swapped, and the log says which swap ran.
+
 | Your card | What to do |
 |---|---|
 | **8 GB** | Everything on **Auto**, batch size 1, stock preset defaults |
@@ -31,7 +33,7 @@ If a preview can't fit, previews auto-disable and **training keeps running and s
 ## SageAttention image generation on AMD
 
 With a compatible SageAttention build installed in Fizgig's Python environment, an AMD launch offers
-**Preferences → Inference performance → Force SageAttention for Krea 2 image generation**.
+**Preferences → Speed-ups for your graphics card → Force SageAttention for Krea 2 image generation**.
 It takes effect on the next image in training previews, Studio, Royale and Profiler. Training keeps its own backend.
 
 Generation follows ComfyUI's fixed-length attention calls: expanded K/V heads, explicit HND layout and

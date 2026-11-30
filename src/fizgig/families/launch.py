@@ -21,6 +21,7 @@ FAMILY_EDIT, ...) plus the values the app reads from its other tabs, all lower c
     caption_concept             the Captions tab's "The concept is" words, for a Concept task
     recaption_triggers          auto-recaption's trigger word for each other folder ({key prefix: word})
     recaption_tasks             auto-recaption's (first try, second try) Captions tab task keys
+    recaption_revise            auto-recaption's first try corrects the caption there is (#244)
     keep_checkpointing          a helper is set to train a share: gradient checkpointing stays on (both halves match)
     samples                     {"enabled", "every", "width", "height", "steps", "cfg", "negative", "seed",
                                  "at_first": ..., "prompts": [lines as typed on the Samples tab]}
@@ -463,6 +464,37 @@ def uncached_pictures(toml_text):
     return n
 
 
+def changed_captions(toml_text):
+    """How many pictures in the dataset TOML's folders have a caption file saved after their text cache (#409: a
+    caption edited between runs, in the Problem Images window or the Captions tab; a resume skips caching, so it
+    would train on the old caption). Edits during a run are re-encoded by the trainer, which rewrites the cache."""
+    import toml
+    from fizgig.dataset.image_dataset import AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS
+    exts = {e.lower() for e in (*IMAGE_EXTENSIONS, *VIDEO_EXTENSIONS, *AUDIO_EXTENSIONS)}
+    try:
+        cfg = toml.loads(toml_text or "")
+    except toml.TomlDecodeError:
+        return 0
+    n = 0
+    for ds in cfg.get("datasets") or []:
+        img, cdir = ds.get("image_directory"), ds.get("cache_directory")
+        if not img or not cdir or not os.path.isdir(img) or not os.path.isdir(cdir):
+            continue
+        ext = ds.get("caption_extension") or (cfg.get("general") or {}).get("caption_extension") or ".txt"
+        te = {}                         # stem -> when its text cache was written (<stem>_<arch>_te.safetensors)
+        for f in os.listdir(cdir):
+            if f.endswith("_te.safetensors"):
+                stem = "_".join(f[:-len(".safetensors")].split("_")[:-2])
+                te[stem] = max(te.get(stem, 0.0), os.path.getmtime(os.path.join(cdir, f)))
+        for f in os.listdir(img):
+            stem, e = os.path.splitext(f)
+            cap = os.path.join(img, stem + ext)
+            if (e.lower() in exts and not is_mask_file(f) and stem in te and os.path.isfile(cap)
+                    and os.path.getmtime(cap) > te[stem]):
+                n += 1
+    return n
+
+
 def multi_caption_on(desc, st):
     """Several captions per picture (#300, the Training tab tick, off by default): each line of a caption file trains
     as a caption of its own. A family that caches text the shared way (description multi_caption); not an edit or a
@@ -816,12 +848,14 @@ def _media_count(folder):
 
 # Folders Fizgig itself makes inside a training folder: never trained on as sub-folders. Image Prep's Keep them safe
 # (originals, then originals_2, _3... on later runs), Exclude by look and the desktop's Remove. Matched in any case.
-OWN_SUBFOLDERS = {"excluded_by_look", "originals", "removed", "fizgig_detail_crops", "detail_masters"}
+OWN_SUBFOLDERS = {"excluded_by_look", "excluded_duplicates", "originals", "removed", "fizgig_detail_crops",
+                  "detail_masters"}
 _OWN_NUMBERED = re.compile(r"originals(_\d+)?", re.IGNORECASE)
 
 
 def is_own_subfolder(name):
-    """A folder Fizgig made inside a training folder (originals, originals_2, excluded_by_look, removed)."""
+    """A folder Fizgig made inside a training folder (originals, originals_2, excluded_by_look, excluded_duplicates,
+    removed)."""
     n = os.path.basename(str(name).rstrip("\\/")).lower()
     return n in OWN_SUBFOLDERS or bool(_OWN_NUMBERED.fullmatch(n))
 
@@ -971,6 +1005,7 @@ def detail_crops_problem(desc, inputs):
     have = set()                         # a picture's crop captioned at any size: the Detail crops stage copies it
     for _label, d in detail_crops.sizes(folder):
         have |= {os.path.splitext(n)[0] for n in os.listdir(d) if n.endswith(ext)}
+    have |= detail_crops.deleted(folder, ext=ext, apply=False)   # a crop you deleted needs no caption
     if any(os.path.splitext(n)[0] not in have for n in detail_crops.pictures(folder)):
         return ("Detail crops need captions, written by the captioner: set the Krea 2 text encoder (or a secondary "
                 "captioning model) in Preferences, or switch Detail crops off for this folder in Image Prep.")
@@ -1276,14 +1311,20 @@ def train_command(desc, inputs, plan):
                                                       ("--recaption_instruction_detailed", "--recaption_task_detailed"))):
                 label, instr, edited = recaption_instruction(key, ovr, st.get("caption_concept") or "")
                 cmd += [flag, instr, task_flag, f'"{label}"' + (" (your edit)" if edited else " (as shipped)")]
-    if any(lw.get(key) for key, _ in watch) and "--text_encoder" not in cmd:
-        cmd += ["--text_encoder", _model(st, desc, "text_encoder")]   # caption repair re-encodes
+            if st.get("recaption_revise"):
+                cmd += ["--recaption_revise"]
+    if (any(lw.get(key) for key, _ in watch) or desc.loss_watch) and "--text_encoder" not in cmd:
+        # caption repair re-encodes: an edit from the Captions tab or the per-image loss view during the run is
+        # queued and re-encoded at the next epoch, loss-watch ticks or not (the trainer loads it only then)
+        cmd += ["--text_encoder", _model(st, desc, "text_encoder")]
     if ("lokr" in desc.network_types and str(st.get("NETWORK_TYPE", "")).startswith("LoKR")
             and not slider_on(desc, st)):        # a slider is always a plain LoRA
         cmd += ["--network_type", "lokr", "--lokr_factor", str(st.get("LOKR_FACTOR", 8))]
     swap = swap_blocks(st.get("blocks_swap"))
     if swap:
         cmd += ["--blocks_to_swap", str(swap)]       # -1: the trainer sizes it for the precision that runs
+    if st.get("send_only_swap"):
+        cmd += ["--send_only_swap"]
     if desc.ema_default:
         ema = str(st.get("FAMILY_EMA", "") or desc.ema_default).split(" ")[0]
         if ema != "Off":
@@ -1872,10 +1913,18 @@ MASK_FLOORS = ("0 - not at all", "0.05", "0.1 (recommended)", "0.2", "0.3", "0.5
 MASK_PRIORS = ("Off", "0.5", "1", "2")
 
 
+def no_photos(folder, include_subfolders=False):
+    """A training folder (with its sub-folders when they train) holding clips or voice and no photos: nothing to
+    mask, nor for Element boost to find. The Training tab hides both for it (#402)."""
+    media = dataset_media(folder, include_subfolders) if folder else set()
+    return bool(media) and "photo" not in media
+
+
 def masked_on(desc, st):
     """Masked training (fizgig/dataset/masks.py): the tick on, a family whose driver takes masks, a run that trains on
-    pictures (a prompt slider makes its own)."""
-    return bool(st.get("MASKED_TRAINING")) and desc.masked_training and not slider_on(desc, st, "prompts")
+    pictures (a prompt slider makes its own; a folder of clips has none)."""
+    return (bool(st.get("MASKED_TRAINING")) and desc.masked_training and not slider_on(desc, st, "prompts")
+            and not no_photos(_s(st.get("image_folder")), subfolders_on(desc, st)))
 
 
 def mask_floor(st):
@@ -1937,8 +1986,10 @@ def boost_too_small(desc, st):
 
 def face_weight(desc, st):
     """Boost the face: the face weight when ticked, else None. Stills of a family with masked training, not a
-    prompt slider (no photos), at BOOST_MIN_MP or more."""
+    prompt slider (no photos) nor a folder of clips, at BOOST_MIN_MP or more."""
     if not (st.get("FACE_BOOST") and desc.element_boost and desc.masked_training) or slider_on(desc, st, "prompts"):
+        return None
+    if no_photos(_s(st.get("image_folder")), subfolders_on(desc, st)):
         return None
     if boost_too_small(desc, st):
         return None
@@ -2234,6 +2285,12 @@ def plan(desc, inputs):
         if n:                           # a resume expects its cache; deleted by hand, it's made again (only what's gone)
             inputs["recache"] = True
             p.console.append(f"[cache] {n} picture(s) have no cache - caching them before the run resumes.\n")
+    recaption = 0
+    if resuming and not inputs.get("recache") and inputs.get("enable_cache", True):
+        recaption = changed_captions(p.dataset_toml)
+        if recaption:                   # captions edited since the last run: the text stage alone, every caption
+            p.console.append(f"[cache] {recaption} caption(s) changed since they were cached - encoding the "
+                             "captions again before the run resumes.\n")
     crop_sizes = detail_crop_sizes(desc, inputs)
     if crop_sizes:                      # before caching: the crops (and their captions) the dataset blocks name
         from fizgig.krea2.caption_text import recaption_instruction
@@ -2251,10 +2308,14 @@ def plan(desc, inputs):
     if caches(desc, inputs):
         p.stages += [Stage("Cache Preparation", cache_command(desc, inputs, "latents")),
                      Stage("Text Encoder Caching", cache_command(desc, inputs, "text"))]
+    elif recaption:
+        p.stages.append(Stage("Text Encoder Caching", cache_command(desc, inputs, "text")))
     if stage_cfg:
         if caches(desc, inputs):
             p.stages += [Stage(f"Cache Preparation ({smp:g} MP)", cache_command(desc, inputs, "latents", stage_cfg)),
                          Stage(f"Text Encoder Caching ({smp:g} MP)", cache_command(desc, inputs, "text", stage_cfg))]
+        elif recaption:
+            p.stages.append(Stage(f"Text Encoder Caching ({smp:g} MP)", cache_command(desc, inputs, "text", stage_cfg)))
         train += ["--stage_dataset_config", stage_cfg, "--stage_until", f"{stage_until(inputs):g}",
                   "--stage_blend", f"{STAGE_BLEND:g}"]
     p.stages.append(Stage("Training", train))

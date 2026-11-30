@@ -220,6 +220,8 @@ MINIMAX_IMAGE = FamilyDescription(
     slider_sources=("pairs",),
     edit_training=True,               # one checkpoint for text-to-image and edits (model card)
     edit_references=16,               # "supports up to 16 reference images" (model card)
+    reference_strength=True,          # Studio's reference Strength box (and Royale's sequential reference)
+    reference_strength_noise=True,    # ...set as the reference rows' noise level, the model's own (not latent scaling)
     edit_note=("Pairs of an original and its edited version, the same crop and shape - about 40 pairs. Each photo "
                "1 MP or larger; Fizgig resizes them."),
     batch_training=True,              # Batch size (Other Options): pictures packed one after another (forward_packed)
@@ -340,12 +342,23 @@ MINIMAX_IMAGE = FamilyDescription(
                          ("LCM, noise 1.1 → 0.9", "sampler=lcm"),
                          ("Euler (the model's own)", "sampler=euler")),
                      hint=_SAMPLER_HINT, explain=_SAMPLER_EXPLAIN, studio=True),
+        # Speed boost (Peter, 23 Nov 2026): MiniMax H3's clip speed boost on a still - the first steps at half size,
+        # then the full size. On / off; on = 2 steps or a third of the steps, whichever is more (Peter's pick)
+        FamilyOption("MINIMAX_IMAGE_SPEED_BOOST", "Speed boost", tab="samples", choices=(
+                         ("Off", ""), ("On", "boost_steps=auto")),
+                     hint="Renders the first steps at half the width and height (a quarter of the pixels), then grows "
+                          "the picture to full size for the rest, as MiniMax H3's Speed Boost does for clips: 2 steps "
+                          "or a third of the steps, whichever is more (2 of the usual 6). Faster; the later steps at "
+                          "full size make the detail.",
+                     studio=True),
     ),
     workbench=("repair", "profiler", "extract", "royale"),
 
     presets=(
         ("✨ MiniMax H3 Image Standard (rank 32, full model)", _preset(32, epochs=30, likeness=True, optimizer="automagic4", lr=2.5e-4)),
-        ("✨ MiniMax H3 Image Style (rank 16)", _preset(16, epochs=64)),
+        # Style on CAME at a fixed 5e-5 (Peter, 28 Nov 2026): A/B on a papercut set, epoch 20 - Automagic v3 at 2.8e-4
+        # left people nearly photographic, CAME had them in the style too
+        ("✨ MiniMax H3 Image Style (rank 16, 5e-5)", _preset(16, epochs=64, optimizer="came", lr=5e-5)),
         ("✨ MiniMax H3 Image Edit (rank 8)", _preset(8, epochs=12, edit=True)),
         ("✨ MiniMax H3 Image Slider (rank 8)", _preset(8, epochs=20, slider=True)),
         ("✨ MiniMax H3 Image Fine-tune (5e-5)", _preset(16, likeness=True, lr=5e-5, ft=True)),
