@@ -3,7 +3,9 @@
 Distilled from the Claude Code session transcript
 (`C:\Users\marduk191\.claude\projects\O--Fizgig\2e87b4c8-f0d8-454f-a1bc-095fbc35422c.jsonl`,
 2026-07-28 → 2026-11-22, ~400 session resumes) plus the project memory files under
-`C:\Users\marduk191\.claude\projects\O--Fizgig\memory\`. Last upstream state: **v9.9.5**, merge commit `b6a985a8`, pushed 2026-12-10. torch 2.15.0+cu134, pillow 13.0.0.
+`C:\Users\marduk191\.claude\projects\O--Fizgig\memory\`. Last upstream state: **v9.9.5**
+(`f5fec2bb`), merge commit `b6a985a8`, branch tip `250f769c`, pushed 2026-12-10.
+torch 2.15.0+cu134, pillow 13.0.0.
 
 ## Learned User Preferences
 
@@ -148,7 +150,14 @@ Distilled from the Claude Code session transcript
      `_unpinned_gpu_uuid()` gives the 5090. Stop the server by command line afterwards.
    - Real caching only when caching code changed and the 5090 is idle:
      `src/fizgig/families/cache.py --family krea2 --stage latents|text --dataset_config
-     <toml> --model <path>`, TOML pointed at an empty scratch cache dir.
+     <toml> --model <path>`, TOML pointed at an empty scratch cache dir. Run it with
+     `PYTHONPATH=O:/Fizgig/src ./venv/Scripts/python.exe` from the repo root and
+     `--device cuda:0` (the 5090 — CUDA order is the opposite of NVML's). The cache
+     files are named `<stem>_<h>x<w>_krea2drv.safetensors` (latents) and
+     `<stem>_krea2drv_te.safetensors` (text) — count them by those suffixes, not by a
+     `latent` prefix. v9.9.5 changed the caching path (krea2 native GQA, `keep` masks,
+     the compile boundary, dataset prep), so the real run is required, not optional.
+     Verified 2026-12-10 on the 5090: 40/40 latents + 40/40 text caches written.
 4. Commit, then push **both** `fork/gpu-select-and-caption-encoding` and
    `origin/master:refs/heads/master` (no PR), verify with `gh api`.
 
