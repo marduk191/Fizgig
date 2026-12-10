@@ -1105,6 +1105,7 @@ def simulated_card(card_gb=32.0, others_gb=0.0, capped=True, expandable=False, c
         pass
     import concurrent.futures
     import fizgig.modules.offloading  # noqa: F401 - loaded so its mover thread is made inline below
+    # [fork] simulated_card caps the real card at REAL_CAP; the fraction is restored on exit.
     old_fraction = None
     if CARD_PRESENT:                           # the real card: a context only, no memory (see REAL_CAP)
         old_fraction = _real_cuda["get_per_process_memory_fraction"]()
