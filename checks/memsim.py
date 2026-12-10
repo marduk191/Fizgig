@@ -59,8 +59,8 @@ try:
 except Exception:                              # noqa: BLE001 - no driver
     pass
 REAL_CAP = 0.0005                              # of the real card: any real allocation past a few MB fails, loudly
-_real_cuda = {n: getattr(torch.cuda, n) for n in ("max_memory_allocated", "set_per_process_memory_fraction",
-                                                   "reset_peak_memory_stats")}
+_real_cuda = {n: getattr(torch.cuda, n) for n in ("max_memory_allocated", "get_per_process_memory_fraction",
+                                                   "set_per_process_memory_fraction", "reset_peak_memory_stats")}
 
 # The margin every figure carries. Simulated minus measured on a 5090 (20 Nov 2026, Klein 9B, each stage and preview
 # phase): allocated within 0.03 GB everywhere; reserved from -0.32 GB (the preview's render and decode, 2.6%: the real
@@ -1105,7 +1105,9 @@ def simulated_card(card_gb=32.0, others_gb=0.0, capped=True, expandable=False, c
         pass
     import concurrent.futures
     import fizgig.modules.offloading  # noqa: F401 - loaded so its mover thread is made inline below
+    old_fraction = None
     if CARD_PRESENT:                           # the real card: a context only, no memory (see REAL_CAP)
+        old_fraction = _real_cuda["get_per_process_memory_fraction"]()
         _real_cuda["set_per_process_memory_fraction"](REAL_CAP)
         _real_cuda["reset_peak_memory_stats"]()   # run_launch checks this run's real peak
 
@@ -1147,6 +1149,8 @@ def simulated_card(card_gb=32.0, others_gb=0.0, capped=True, expandable=False, c
             yield meter
         finally:
             CURRENT = None
+            if CARD_PRESENT:                   # the cap was the simulation's: the real card gets its memory back, or
+                _real_cuda["set_per_process_memory_fraction"](old_fraction)   # the next test's real allocations die on 16 MB
 
 
 # ---- a run as the page launches it ------------------------------------------------------------------------------------
