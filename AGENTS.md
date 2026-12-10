@@ -174,9 +174,10 @@ Pitfalls learned the hard way:
   `output_loras/.gitkeep` (shows `D` in git status), plus untracked
   `output_loras - Shortcut.lnk`, `Launch Fizgig.bat - Shortcut.lnk` and `.claude/`.
 - **3 of 28 simulated-GPU family launch checks fail on a simulated 16 GB card**
-  (`minimax-16`, `minimax_image-16`, `qwen_image21-16` — all Text Encoder Caching OOM
-  at ~13.5-14 GB of a 14.11 GB simulated card) — simulation limitation, needs a real
-  16 GB card to confirm; measured 2026-12-10 (`FIZGIG_MEMSIM=1`, 62 min run).
+  (`minimax-16` and `minimax_image-16` OOM in Text Encoder Caching at 13.96/14.11 GB;
+  `qwen_image21-16` OOMs in Training, moving the model back to the card after a preview
+  render, at 14.05/14.11 GB) — all near-misses on the simulated 14.11 GB card; needs a
+  real 16 GB card to confirm; measured 2026-12-10 (`FIZGIG_MEMSIM=1`, 62 min run).
 - **Upstream `checks/` is skipped in CI** (needs CUDA torch) — the fork's `tests/` is
   what actually gates merges here.
 - No TODO/FIXME markers in `src/` as of 2026-12-10.
