@@ -3,8 +3,7 @@
 Distilled from the Claude Code session transcript
 (`C:\Users\marduk191\.claude\projects\O--Fizgig\2e87b4c8-f0d8-454f-a1bc-095fbc35422c.jsonl`,
 2026-07-28 → 2026-11-22, ~400 session resumes) plus the project memory files under
-`C:\Users\marduk191\.claude\projects\O--Fizgig\memory\`. Last upstream state: **v9.9.1**,
-merge commit `667d3698`, pushed 2026-11-29. torch 2.15.0+cu134, pillow 13.0.0.
+`C:\Users\marduk191\.claude\projects\O--Fizgig\memory\`. Last upstream state: **v9.9.5**, merge commit `b6a985a8`, pushed 2026-12-10. torch 2.15.0+cu134, pillow 13.0.0.
 
 ## Learned User Preferences
 
@@ -66,6 +65,12 @@ merge commit `667d3698`, pushed 2026-11-29. torch 2.15.0+cu134, pillow 13.0.0.
    `@torch.no_grad()` decorator in the optimizer settings file crashed the torch-free
    server import (fork has a lazy `_no_grad`); the new Open-window file picker mangled
    the fork's LoRA picker start-folder list.
+9. **2026-12-10 — v9.9.5 merge.** 73 commits, zero conflicts. Headline: Ideogram 4.6
+   training support. One real regression found and fixed in-scope: `checks/memsim.py`'s
+   `simulated_card` capped the real card's per-process memory fraction at `REAL_CAP`
+   (0.05%) and never restored it, so every test after a simulated block inherited a
+   ~16 MB card — `test_native_gqa` died with "16.29 MiB allowed". Fixed by capturing and
+   restoring the fraction (marked `[fork]`); full `checks/` went 1329/1 → 1330/0.
 
 ## Completed features (fork work still carried, all marked `[fork]`)
 
@@ -92,7 +97,11 @@ merge commit `667d3698`, pushed 2026-11-29. torch 2.15.0+cu134, pillow 13.0.0.
   `user_data/launch_error.log`; replaces upstream's reporter that died with `launch.pyw`.
 - **`run_fizgig_console.bat` / `.sh`** run `fizgig.py`; must stay separate files because
   the updater restores the shipped launchers.
-- **Fork test suite:** 25 files, **558 checks** (2026-11-29; grew with upstream's
+- **Simulated-card fraction restore** in `checks/memsim.py` `[fork]`: `simulated_card`
+  caps the real card at `REAL_CAP` (0.05%) for the simulated launch, then restores the
+  previous per-process memory fraction on exit. Without the restore, any real-CUDA test
+  running after a simulated block inherits a ~16 MB card and OOMs on the first allocation.
+- **Fork test suite:** 25 files, **568 checks** (2026-12-10; grew with upstream's
   surfaces — compare counts every merge), ~5× upstream's deleted
   harness. `test_gpu_env` covers the fork's GPU logic; `test_caption_text` pins upstream's
   caption module. Run: `PYTHONPATH=src ./venv/Scripts/python.exe tests/test_*.py`.
@@ -114,6 +123,9 @@ merge commit `667d3698`, pushed 2026-11-29. torch 2.15.0+cu134, pillow 13.0.0.
 - **Captioning:** any-encoding caption reading (fork-origin, now upstream's
   `dataset/caption_file.py`), Qwen3-VL + JoyCaption registry, offline tokenizers
   (Anima/ACE-Step/SDXL from HF cache).
+- **Ideogram 4.6** — training adapter in every preset (slider preset 5e-5), base-model
+  picker, block-only LoRA, unbatched preview conditioning; MOSS-Image presets; measured
+  compile/memory figures; 8 GB text encoder quantised as the normal path.
 - **Misc:** text-encoder unload frees VRAM (collector + cache return), GGUF/non-safetensors
   refused by first eight bytes, Vimoo Glyph-ByT5 re-download from Glyph-SDXL-v2.
 
@@ -128,7 +140,7 @@ merge commit `667d3698`, pushed 2026-11-29. torch 2.15.0+cu134, pillow 13.0.0.
      hides all its checks (v9.6.3 dropped 516 → 469 this way).
    - Upstream `checks/` (pytest, not in the venv): `pip install --target <scratch>/pytestlib
      pytest`, then `sys.path.append(<that dir>)` (APPEND — the target dir bundles an older
-     `packaging`) and `pytest.main(['checks'])`. 1210 tests as of v9.9.1, ~10-15 min.
+     `packaging`) and `pytest.main(['checks'])`. 1330 tests as of v9.9.5, ~12 min.
    - Smoke test from a **scratch copy** (`git ls-files -co --exclude-standard -z | tar
      --null -T - -cf - | tar -xf - -C <scratch>`), started with the real venv as
      `fizgig.py --web --port 7911`; the API needs `X-Fizgig-Token` from the page's
@@ -158,14 +170,13 @@ Pitfalls learned the hard way:
 
 ## Open TODOs / known issues
 
-- **Uncommitted local (intentional, left out of the 2026-11-22 commit):** user deleted
+- **Uncommitted local (intentional, left out of the commits):** user deleted
   `output_loras/.gitkeep` (shows `D` in git status), plus untracked
-  `output_loras - Shortcut.lnk` and `.claude/`.
-- **7 of 28 simulated-GPU family launch checks fail on a simulated 16 GB card** (H3 and
-  H3 Image text caching, Qwen 2.1 training, Z-Image Base / Flux 3 / MOSS-Image previews,
-  a fake-tensor assertion in Krea 2's swapped preview) — upstream work, "being checked
-  against a real 16 GB card" as of commit `288bddea`; status may have moved since, and
-  it needs a CUDA-torch machine to re-run.
+  `output_loras - Shortcut.lnk`, `Launch Fizgig.bat - Shortcut.lnk` and `.claude/`.
+- **3 of 28 simulated-GPU family launch checks fail on a simulated 16 GB card**
+  (`minimax-16`, `minimax_image-16`, `qwen_image21-16` — all Text Encoder Caching OOM
+  at ~13.5-14 GB of a 14.11 GB simulated card) — simulation limitation, needs a real
+  16 GB card to confirm; measured 2026-12-10 (`FIZGIG_MEMSIM=1`, 62 min run).
 - **Upstream `checks/` is skipped in CI** (needs CUDA torch) — the fork's `tests/` is
   what actually gates merges here.
-- No TODO/FIXME markers in `src/` as of 2026-11-29.
+- No TODO/FIXME markers in `src/` as of 2026-12-10.
