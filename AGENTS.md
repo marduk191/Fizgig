@@ -4,7 +4,7 @@ Distilled from the Claude Code session transcript
 (`C:\Users\marduk191\.claude\projects\O--Fizgig\2e87b4c8-f0d8-454f-a1bc-095fbc35422c.jsonl`,
 2026-07-28 → 2026-11-22, ~400 session resumes) plus the project memory files under
 `C:\Users\marduk191\.claude\projects\O--Fizgig\memory\`. Last upstream state: **v9.9.5**
-(`f5fec2bb`), merge commit `b6a985a8`, branch tip `250f769c`, pushed 2026-12-10.
+(`f5fec2bb`), merge commit `b6a985a8`, branch tip `246db851`, pushed 2026-12-10.
 torch 2.15.0+cu134, pillow 13.0.0.
 
 ## Learned User Preferences
