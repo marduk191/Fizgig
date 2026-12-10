@@ -5,6 +5,53 @@ _ARTICLE = "https://github.com/shootthesound/Fizgig/blob/master/docs/NEWS.md"
 
 NEWS = [
     {
+        "date": "10 Dec 2026",
+        "title": "Ideogram 4.6 training adapter",
+        "body": (
+            "Following last night's Ideogram 4.6 support, its LoRAs and fine-tunes now train with Fizgig's own training "
+            "adapter: skin keeps its real texture through training, and likeness arrives sooner.\n\n"
+            "It downloads with the other Ideogram files, and the updater adds it if you already have Ideogram 4.6."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#10-dec-2026-ideogram-46-training-adapter"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.9.5"}],
+    },
+    {
+        "date": "9 Dec 2026",
+        "title": "Ideogram 4.6",
+        "body": (
+            "Ideogram's 9.3B text-to-image and editing model trains in Fizgig: LoRA, LoKR, sliders, edit LoRAs and "
+            "fine-tunes, with Studio's full block controls. It renders in 12 steps without CFG.\n\n"
+            "Auto fits it from 8 GB cards up. It is under Ideogram's non-commercial licence: accept it on Hugging Face "
+            "and add your token in Preferences."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#9-dec-2026-ideogram-46"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.9.4"}],
+    },
+    {
+        "date": "4 Dec 2026",
+        "title": "Faster masked training, and Prodigy + Schedule-Free",
+        "body": (
+            "With masked training, a new row sends only half or a quarter of the background through the model each "
+            "step while your subject always goes through: steps up to 30% faster in our tests.\n\n"
+            "Prodigy + Schedule-Free in Optimizer Type, thanks to @DanPli; two Krea 2 speed options from @knoic; and "
+            "a Captions tab that opens fast on big folders, thanks to @spaghettified26."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#4-dec-2026-faster-masked-training-and-prodigy--schedule-free"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.9.3"}],
+    },
+    {
+        "date": "2 Dec 2026",
+        "title": "Anima Turbo previews and Anima 2.9B",
+        "body": (
+            "Anima LoRAs now preview on the official Anima Turbo: 10 steps, no CFG. Anima 2.9B, the community "
+            "40-block expansion, trains LoRAs and full fine-tunes as its own model, thanks to @xiaofange-hash.\n\n"
+            "A seed for any sample prompt and one caption for a regularisation set, thanks to @NiceDragon8066; "
+            "pictures dropped on Image Prep or Captions go into your training folder, thanks to @AlonDan."
+        ),
+        "links": [{"text": "Read more", "href": _ARTICLE + "#2-dec-2026-anima-turbo-previews-and-anima-29b"},
+                  {"text": "Release notes", "href": "https://github.com/shootthesound/Fizgig/releases/tag/v9.9.2"}],
+    },
+    {
         "date": "30 Nov 2026",
         "title": "Compile Blocks with masked training works on pods",
         "body": (

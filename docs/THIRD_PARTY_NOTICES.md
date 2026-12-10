@@ -112,6 +112,14 @@ Upstream: https://github.com/black-forest-labs/flux-3-image-klein
 
 ---
 
+## Ideogram 4.6 dev inference code (Ideogram, Inc.) — Apache License 2.0
+
+Upstream: https://huggingface.co/ideogram-ai/Ideogram-4.6-dev-code
+
+`src/fizgig/ideogram46/` (the transformer, the Flux.2 autoencoder and its latent normalisation) is ported from Ideogram's reference implementation; its licence is in `src/fizgig/ideogram46/LICENSE`. Licensed under the Apache License, Version 2.0. (Model weights are distributed separately under the Ideogram 4.6 Non-Commercial licence.)
+
+---
+
 ## Diffusers / Qwen-Image VAE — Apache License 2.0
 
 Upstream: https://github.com/huggingface/diffusers
@@ -347,6 +355,20 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Prodigy + Schedule-Free (`prodigy-plus-schedule-free`, Logan Booker) — Apache License 2.0
+
+Upstream: https://github.com/LoganBooker/prodigy-plus-schedule-free
+Copyright Logan Booker and contributors.
+
+`src/fizgig/training/prodigy_plus.py` is vendored from release v2.0.1 (`prodigyplus/core_optimiser.py` and
+`prodigyplus/prodigy_plus_schedulefree.py`, commit 338cf401f1d3). Modified: the two files are joined into one
+module, and the hook that patches another trainer's fused-backward module is left out.
+
+Licensed under the Apache License, Version 2.0:
+http://www.apache.org/licenses/LICENSE-2.0
+
+---
 
 ## CAME (Yang Luo) — MIT License
 
